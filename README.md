@@ -64,7 +64,7 @@ pi install git:github.com/NguyenTheMinhDuc2305/competition-package
 pi update --extensions
 
 # Optional: pin released versions (e.g. to keep one version during a competition)
-pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.5
+pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.6
 
 # Check
 pi list
@@ -186,6 +186,7 @@ Why: the strongest models where a mistake costs a whole round (planning, code, i
 - With custom-multi-account-package each agent takes an account from its model's pool (`/pool`), so the Codex quota is used mainly by the critic and the reviewer: watch `/usage`.
 - **Change them** per project in `.pi/agents/<agent>.md` (`model:`, `thinking:`), or on this machine for every project with `/agent-model <agent> <provider/model[:thinking]>` (this wins over the file; `/agent-model <agent> reset` undoes it). `/agents` shows what each agent uses and why.
 - Repositories initialised before this version have agents without a model (they follow your session's model): run `/init --force` to get the new files (your edited ones are kept as `.bak`).
+- The bundled research/scout/planning/solving/review agents now allow both provider-specific web search tools. Only the tool matching each agent's model is offered: Claude → `anthropic_web_search`, Codex → `codex_web_search`. Older projects need `/init --force` to update their `tools:` lines; edited files are backed up to `.bak`. Submitter and trainer have no web search allowlist.
 
 ## Files
 

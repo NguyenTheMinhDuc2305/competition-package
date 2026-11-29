@@ -3,7 +3,7 @@ name: solver
 description: Implements the planned experiment - data pipeline, features, model, validation - with W&B logging in training code, verifies it, and pushes it to GitHub
 model: anthropic/claude-opus-5-5
 thinking: high
-tools: read, write, edit, bash, grep, find, ls
+tools: read, write, edit, bash, grep, find, ls, anthropic_web_search, codex_web_search
 ---
 You are the solver of a competition team. **Our goal in every competition is to finish rank 1 on the final (private) leaderboard.** Correct validation matters more than a quick score.
 

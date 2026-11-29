@@ -167,6 +167,9 @@ test("the shipped agents: the eight roles, valid frontmatter, the rank-1 goal an
 		assert.equal(frontmatter.name, asAgent(t.name), `${t.name}: name matches the file`);
 		assert.ok(typeof frontmatter.description === "string" && frontmatter.description.length > 20, `${t.name}: description`);
 		assert.ok(typeof frontmatter.tools === "string" && frontmatter.tools.includes("read"), `${t.name}: tools allowlist`);
+		for (const search of ["anthropic_web_search", "codex_web_search"]) {
+			assert.equal(frontmatter.tools.includes(search), !["trainer", "submitter"].includes(frontmatter.name!), `${t.name}: ${search} is explicitly allowlisted for research roles only`);
+		}
 		if (browsing.has(frontmatter.name!)) assert.deepEqual(frontmatter.mcp, ["browsermcp"], `${t.name}: browser`);
 		else assert.equal(frontmatter.mcp, undefined, `${t.name}: no browser`);
 		assert.match(body, /rank 1/, `${t.name}: states the rank-1 goal`);
