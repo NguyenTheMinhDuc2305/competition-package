@@ -1,0 +1,97 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { type ExecRunner, parseCheck, parseCsv, runCheck } from "../src/engine/checkers.ts";
+import { DEFAULT_CONFIG, loadConfig } from "../src/workflow/config.ts";
+import { lineChart, writeProgressDocs } from "../src/workflow/progress.ts";
+import { RESULT_SCHEMAS, validateResult } from "../src/workflow/results.ts";
+
+const fixed = (stdout: string, code = 0): ExecRunner => async () => ({ code, stdout, stderr: code ? "boom" : "" });
+
+test("checkers: Kaggle kernel status, Kaggle submissions by key, SSH marker files, custom commands", async () => {
+	assert.equal((await runCheck({ kind: "kaggle-kernel", slug: "a/b" }, fixed('a/b has status "KernelWorkerStatus.RUNNING"'))).state, "running");
+	assert.equal((await runCheck({ kind: "kaggle-kernel", slug: "a/b" }, fixed('a/b has status "KernelWorkerStatus.COMPLETE"'))).state, "complete");
+	assert.equal((await runCheck({ kind: "kaggle-kernel", slug: "a/b" }, fixed('a/b has status "KernelWorkerStatus.ERROR"'))).state, "failed");
+	assert.equal((await runCheck({ kind: "kaggle-kernel", slug: "a/b" }, fixed("", 1))).state, "unknown", "CLI errors are inconclusive, not failures");
+
+	const csv = 'fileName,date,description,status,publicScore\nb.csv,2026,"comp-r1-a1, retry",complete,0.812\na.csv,2026,old,complete,0.7\n';
+	const got = await runCheck({ kind: "kaggle-submission", competition: "c", key: "comp-r1-a1" }, fixed(csv));
+	assert.deepEqual(got, { state: "complete", detail: "public score 0.812", data: { lb: 0.812 } });
+	assert.equal((await runCheck({ kind: "kaggle-submission", competition: "c", key: "nope" }, fixed(csv))).state, "unknown");
+	assert.equal((await runCheck({ kind: "kaggle-submission", competition: "c", key: "comp-r1-a1" }, fixed('description,status,publicScore\ncomp-r1-a1,pending,\n'))).state, "running");
+
+	let seen: readonly string[] = [];
+	const ssh: ExecRunner = async (_c, args) => ((seen = args), { code: 0, stdout: "complete\n", stderr: "" });
+	assert.equal((await runCheck({ kind: "ssh-file", host: "u@gpu", done: "/r/DONE", failed: "/r/FAILED" }, ssh)).state, "complete");
+	assert.equal(seen[seen.length - 2], "u@gpu");
+	assert.match(seen.at(-1)!, /test -e '\/r\/DONE'.*test -e '\/r\/FAILED'/);
+
+	assert.equal((await runCheck({ kind: "command", command: "x" }, fixed("log line\nfailed\n"))).state, "failed");
+	assert.equal((await runCheck({ kind: "command", command: "x" }, fixed("??"))).state, "unknown");
+	assert.equal((await runCheck({ kind: "time" }, fixed(""))).state, "complete");
+});
+
+test("CSV parsing handles quotes, commas and CRLF", () => {
+	assert.deepEqual(parseCsv('a,b\r\n"x, y","say ""hi"""\r\n'), [{ a: "x, y", b: 'say "hi"' }]);
+});
+
+test("check specs from agents are validated", () => {
+	assert.deepEqual(parseCheck({ kind: "ssh-file", host: "h", done: "/d" }), { kind: "ssh-file", host: "h", done: "/d" });
+	assert.match(parseCheck({ kind: "ssh-file", host: "h" }) as string, /needs host and done/);
+	assert.match(parseCheck({ kind: "webhook" }) as string, /unknown check kind/);
+});
+
+test("results: every step kind has a schema, and the contracts are enforced", () => {
+	for (const schema of Object.values(RESULT_SCHEMAS)) assert.match(schema, /"summary"/);
+	assert.ok(validateResult("plan", { summary: "s", action: "run", proposal: "proposal02", location: "kaggle", reason: "r" }).ok);
+	const noLocation = validateResult("plan", { summary: "s", action: "run", proposal: "p", reason: "r" });
+	assert.ok(!noLocation.ok && /location/.test(noLocation.error));
+	const lazyTrain = validateResult("train", { summary: "s", status: "launched", location: "ssh", check: { kind: "agent" } });
+	assert.ok(!lazyTrain.ok && /needs a job check/.test(lazyTrain.error), "a launched training must be checked by a job checker");
+	assert.ok(validateResult("train", { summary: "s", status: "needs_user", location: "colab", message: "run it" }).ok);
+	const finalCritic = validateResult("critic", { summary: "s" }, { final: true });
+	assert.ok(!finalCritic.ok && /required on the final turn/.test(finalCritic.error));
+	assert.ok(validateResult("critic", { summary: "s" }, { final: false }).ok);
+	const scored = validateResult("submit", { summary: "s", status: "scored" });
+	assert.ok(!scored.ok && /lb is required/.test(scored.error));
+	assert.ok(validateResult("collect", { summary: "s", status: "ok", localPath: "p", cleanup: { done: true, remaining: [] } }).ok);
+});
+
+test("workflow.json: defaults, valid overrides, invalid values reported", () => {
+	const dir = mkdtempSync(join(tmpdir(), "competition-config-"));
+	try {
+		const path = join(dir, "workflow.json");
+		assert.deepEqual(loadConfig(path).config, DEFAULT_CONFIG);
+		writeFileSync(path, JSON.stringify({ debateTurns: 3, discussionCheckHours: -1, stopAtRank1: "yes" }));
+		const { config, problems } = loadConfig(path);
+		assert.equal(config.debateTurns, 3);
+		assert.equal(config.discussionCheckHours, DEFAULT_CONFIG.discussionCheckHours);
+		assert.equal(problems.length, 2);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("Progress.md and its SVG charts come from the recorded entries", () => {
+	const dir = mkdtempSync(join(tmpdir(), "competition-progress-"));
+	try {
+		const entries = [
+			{ at: "2026-12-01T10:00:00.000Z", round: 1, proposal: "proposal01", cv: 0.21, lb: 0.25, rank: 40, top1: 0.18 },
+			{ at: "2026-12-02T10:00:00.000Z", round: 2, proposal: "proposal03", cv: 0.19, lb: 0.2, rank: 12, top1: 0.18 },
+		];
+		writeProgressDocs(dir, { name: "Comp", platform: "kaggle", metricName: "RMSE", metricDirection: "min" }, entries, new Date("2026-12-02T11:00:00Z"));
+		const md = readFileSync(join(dir, "docs", "Progress.md"), "utf8");
+		assert.match(md, /Latest: LB \*\*0\.2\*\*, rank \*\*12\*\*, rank-1 score 0\.18 \(gap 0\.02\)\. Best LB: 0\.2 \(round 2, proposal03\)/, "lower is better for RMSE");
+		assert.match(md, /!\[rank\]\(assets\/progress-rank\.svg\)/);
+		const rank = readFileSync(join(dir, "docs", "assets", "progress-rank.svg"), "utf8");
+		assert.match(rank, /^<svg [\s\S]*<polyline[\s\S]*<\/svg>\n$/);
+		const score = readFileSync(join(dir, "docs", "assets", "progress-score.svg"), "utf8");
+		assert.match(score, /RMSE, lower is better/);
+		assert.match(score, /rank-1 score/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+	assert.match(lineChart("t <&>", ["a"], [{ name: "s", color: "#000", values: [1] }], { yLabel: "y" }), /t &lt;&amp;&gt;/, "text is escaped; one point works");
+});

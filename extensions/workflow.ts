@@ -1,0 +1,323 @@
+/**
+ * Pi glue for the durable competition workflow:
+ *
+ *   /run start <url|name> [...]   start the workflow in this repository (see START_USAGE)
+ *   /run status                   where it is: running, sleeping (next check), waiting for you, recent steps
+ *   /run done <step>              you did what a waiting step asked (Colab run, manual cleanup, …)
+ *   /run retry <step>             run a step's agent again
+ *   /run stop [--now]             stop (--now also stops the agent working now; its step re-runs later)
+ *   /run resume                   continue a stopped workflow, automatically (Pi's own /resume is for sessions)
+ *   /step                         run exactly one step now
+ *   /autoloop [on|off]            keep running steps by itself (resumed when Pi starts)
+ *
+ * Agents run through custom-pi-subagent-package (pi.events "subagents:run"): each keeps its own
+ * session, model/account and MCP servers. Waiting (training, scores, quotas, discussion schedule)
+ * uses a timer inside Pi: nothing runs while Pi is closed; when it starts again, overdue checks run
+ * at once.
+ */
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { hasEarlierWork, scanProject } from "../src/adopt.ts";
+import { defaultExec } from "../src/engine/checkers.ts";
+import { HEARTBEAT_MS } from "../src/engine/store.ts";
+import { type AgentRun, Engine } from "../src/workflow/engine.ts";
+import { parseStartArgs } from "../src/workflow/start-args.ts";
+
+const PREFIX = "competition";
+const SUBAGENTS_RUN = "subagents:run";
+const MAX_TIMER_MS = 60 * 60_000;
+const BUSY_RETRY_MS = 30_000;
+const REQUIRED_AGENTS = ["scout", "researcher", "critic", "planner", "solver", "trainer", "reviewer", "submitter"];
+
+export function registerWorkflow(pi: ExtensionAPI) {
+	let engine: Engine | undefined;
+	let ctxRef: ExtensionContext | undefined;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let heartbeat: ReturnType<typeof setInterval> | undefined;
+	let driving = false;
+
+	const say = (ctx: ExtensionContext | undefined, message: string, level: "info" | "warning" | "error" = "info") => {
+		try {
+			if (ctx?.hasUI) ctx.ui.notify(message, level);
+			else (level === "error" ? console.error : console.log)(message);
+		} catch {
+			// UI gone
+		}
+	};
+	const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+	const setStatus = (text: string | undefined) => {
+		try {
+			if (ctxRef?.hasUI) ctxRef.ui.setStatus(PREFIX, text);
+		} catch {
+			// UI gone
+		}
+	};
+
+	const statusLine = (e: Engine): string | undefined => {
+		const s = e.state;
+		if (!s) return undefined;
+		if (e.busy) return `🏁 ${e.busy.key} · ${e.busy.agent}`;
+		if (s.status !== "active") return `🏁 ${s.status}`;
+		const waiting = s.steps.find((x) => x.status === "waiting_user");
+		if (waiting) return `🏁 ⏸ ${waiting.key} needs you`;
+		const next = e.nextWakeAt();
+		const sleeping = s.steps.find((x) => x.status === "sleeping");
+		if (sleeping && next) return `🏁 ⏳ ${sleeping.key} · ${new Date(next).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+		return `🏁 round ${s.round}${s.autoloop ? " · auto" : ""}`;
+	};
+	const refreshStatus = () => engine && setStatus(statusLine(engine));
+
+	/** Run one agent through custom-pi-subagent-package. */
+	const runAgent = (agent: string, task: string, signal?: AbortSignal): Promise<AgentRun> =>
+		new Promise((resolve) => {
+			if (!pi.getAllTools().some((t) => t.name === "subagent")) {
+				resolve({ status: "failed", output: "", error: "custom-pi-subagent-package is not loaded" });
+				return;
+			}
+			pi.events.emit(SUBAGENTS_RUN, {
+				agent,
+				task,
+				signal,
+				onProgress: (view: { status?: string; items?: { label?: string }[] }) => {
+					const last = view.items?.at(-1)?.label;
+					if (engine?.busy) setStatus(`🏁 ${engine.busy.key} · ${agent}${last ? ` · ${String(last).slice(0, 40)}` : ""}`);
+				},
+				reply: (r: AgentRun) => resolve(r),
+			});
+		});
+
+	const getEngine = (ctx: ExtensionContext): Engine => {
+		ctxRef = ctx;
+		if (!engine || engine.store.projectDir !== ctx.cwd) {
+			engine = new Engine({ projectDir: ctx.cwd, runAgent, exec: defaultExec, log: (m, level) => say(ctxRef, m, level) });
+		}
+		return engine;
+	};
+
+	const startHeartbeat = () => {
+		if (heartbeat) return;
+		heartbeat = setInterval(() => engine?.store.heartbeat(), HEARTBEAT_MS);
+		heartbeat.unref?.();
+	};
+
+	/** Arm the timer for the earliest sleeping step or discussion check (option A: inside Pi). */
+	const schedule = () => {
+		if (timer) clearTimeout(timer);
+		timer = undefined;
+		const e = engine;
+		const at = e?.nextWakeAt();
+		if (!e || at === undefined) return refreshStatus();
+		const delay = Math.min(Math.max(at - Date.now(), 1000), MAX_TIMER_MS);
+		timer = setTimeout(() => void wake(), delay);
+		timer.unref?.();
+		refreshStatus();
+	};
+
+	/** Timer fired: run due checks; continue automatically when autoloop is on. */
+	const wake = async () => {
+		const e = engine;
+		if (!e) return;
+		if (driving) return schedule();
+		try {
+			if (ctxRef && !ctxRef.isIdle()) {
+				// Do not start agents while the user's own turn is running; look again shortly.
+				timer = setTimeout(() => void wake(), BUSY_RETRY_MS);
+				timer.unref?.();
+				return;
+			}
+		} catch {
+			// stale context: carry on
+		}
+		try {
+			e.reload();
+			if (!e.state || e.state.status !== "active") return refreshStatus();
+			e.lock();
+			await e.tick();
+			if (e.state.autoloop) await drive("loop");
+			else {
+				const ready = e.nextRunnable();
+				if (ready) say(ctxRef, `${PREFIX}: ${ready.key} (${ready.agent}) is ready — /step to run it, or /autoloop on`);
+			}
+		} catch (error) {
+			say(ctxRef, `${PREFIX}: ${errorText(error)}`, "warning");
+		} finally {
+			schedule();
+		}
+	};
+
+	const drive = async (mode: "one" | "loop"): Promise<string> => {
+		const e = engine!;
+		if (driving) return `a step is already running (${e.busy?.key ?? "…"}); /run status`;
+		driving = true;
+		startHeartbeat();
+		try {
+			if (mode === "one") {
+				const step = await e.runOne();
+				return step ? `${step.key} (${step.agent}): ${e.step(step.key)?.status}` : `nothing to run now.\n${e.status()}`;
+			}
+			const ran = await e.loop();
+			return `ran ${ran} step(s).`;
+		} finally {
+			driving = false;
+			schedule();
+		}
+	};
+
+	/** Continue running steps: in the background with a UI; in the foreground for pi -p (which exits after the command). */
+	const continueLoop = async (ctx: ExtensionContext) => {
+		if (ctx.hasUI) void drive("loop").catch((error) => say(ctx, `${PREFIX}: ${errorText(error)}`, "warning"));
+		else say(ctx, `${PREFIX}: ${await drive("loop")}`);
+	};
+
+	/** Checks before agents can run: required package, copied agents, trusted project. */
+	const readiness = (ctx: ExtensionContext): string | undefined => {
+		if (!pi.getAllTools().some((t) => t.name === "subagent")) return "custom-pi-subagent-package is not loaded (pi install git:github.com/NguyenTheMinhDuc2305/pi-subagent-package)";
+		const missing = REQUIRED_AGENTS.filter((a) => !existsSync(join(ctx.cwd, ".pi", "agents", `${a}.md`)));
+		if (missing.length > 0) return `the competition agents are missing in .pi/agents/ (${missing.join(", ")}): run /init first`;
+		if (!ctx.isProjectTrusted()) return "this project is not trusted, so its agents are not loaded: run /trust, then /reload";
+		return undefined;
+	};
+
+	// ---- startup / shutdown ---------------------------------------------------------------------------
+
+	pi.on("session_start", async (_event, ctx) => {
+		const e = getEngine(ctx);
+		const s = e.state;
+		if (!s) return;
+		refreshStatus();
+		if (s.status !== "active" || !ctx.hasUI) return; // pi -p never starts agents by itself
+		const holder = e.store.lockHolder();
+		if (holder) {
+			say(ctx, `${PREFIX}: this workflow is driven by another Pi window (pid ${holder.pid}); /run status shows it`, "info");
+			return;
+		}
+		try {
+			e.lock();
+			startHeartbeat();
+			await e.tick(); // catch up on checks that came due while Pi was closed
+			say(ctx, `${PREFIX}: workflow for ${s.competition.name} — ${statusLine(e) ?? ""}${s.autoloop ? " (autoloop on: continuing)" : " (/step or /autoloop on to continue)"}`);
+			if (s.autoloop) void drive("loop").catch((error) => say(ctx, `${PREFIX}: ${errorText(error)}`, "warning"));
+			else schedule();
+		} catch (error) {
+			say(ctx, `${PREFIX}: ${errorText(error)}`, "warning");
+		}
+	});
+
+	pi.on("session_shutdown", () => {
+		if (timer) clearTimeout(timer);
+		if (heartbeat) clearInterval(heartbeat);
+		timer = heartbeat = undefined;
+		// A step running now stays "running" in state.json and runs again next time (durable).
+		engine?.store.release();
+	});
+
+	// ---- commands --------------------------------------------------------------------------------------
+
+	const RUN_SUBS = ["start", "status", "done", "retry", "stop", "resume"];
+
+	pi.registerCommand("run", {
+		description: "Competition workflow: /run start <url|name> | status | done <step> | retry <step> | stop [--now] | resume",
+		getArgumentCompletions: (prefix) => {
+			const words = prefix.split(/\s+/);
+			if (words.length <= 1) return RUN_SUBS.filter((s) => s.startsWith(words[0] ?? "")).map((s) => ({ value: s, label: s }));
+			if ((words[0] === "done" || words[0] === "retry") && words.length === 2 && engine?.state) {
+				const keys = engine.state.steps.filter((s) => s.status !== "done").map((s) => s.key);
+				return keys.filter((k) => k.startsWith(words[1]!)).map((k) => ({ value: `${words[0]} ${k}`, label: k }));
+			}
+			return null;
+		},
+		handler: async (args, ctx) => {
+			const e = getEngine(ctx);
+			const [sub = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
+			try {
+				switch (sub) {
+					case "start": {
+						const parsed = parseStartArgs(rest.join(" "));
+						if ("error" in parsed) return say(ctx, `${PREFIX}: ${parsed.error}`, "warning");
+						const notReady = readiness(ctx);
+						if (notReady) return say(ctx, `${PREFIX}: cannot start: ${notReady}`, "warning");
+						const adopt = parsed.adopt ?? hasEarlierWork(scanProject(ctx.cwd));
+						if (adopt && !existsSync(join(ctx.cwd, ".pi", "competition", "adopt-inventory.json"))) return say(ctx, `${PREFIX}: earlier work found but not listed yet: run /init first (or /run start … --fresh)`, "warning");
+						await e.start({ name: parsed.name, platform: parsed.platform, adopt, ...(parsed.url ? { url: parsed.url } : {}), ...(parsed.slug ? { slug: parsed.slug } : {}) });
+						startHeartbeat();
+						schedule();
+						return say(ctx, `${PREFIX}: workflow started for ${parsed.name} (${parsed.platform}${adopt ? ", adopting the existing work" : ""}). First step: ${e.state!.steps[0]!.key} (${e.state!.steps[0]!.agent}). Run /step for one step, or /autoloop on to let it run.\nSettings: .pi/competition/workflow.json · resources: .pi/competition/resources.md`);
+					}
+					case "status":
+						e.reload();
+						refreshStatus();
+						return say(ctx, e.status());
+					case "done":
+						if (!rest[0]) return say(ctx, `${PREFIX}: usage: /run done <step>`, "warning");
+						say(ctx, `${PREFIX}: ${e.userDone(rest[0])}`);
+						if (e.state?.autoloop) await continueLoop(ctx);
+						else schedule();
+						return;
+					case "retry":
+						if (!rest[0]) return say(ctx, `${PREFIX}: usage: /run retry <step>`, "warning");
+						say(ctx, `${PREFIX}: ${e.retry(rest[0])}`);
+						if (e.state?.autoloop) await continueLoop(ctx);
+						else schedule();
+						return;
+					case "stop":
+						e.stop();
+						if (rest.includes("--now") && e.abortCurrent()) say(ctx, `${PREFIX}: stopping the agent working now; its step runs again on /run resume`);
+						schedule();
+						return say(ctx, `${PREFIX}: stopped. /run resume continues.`);
+					case "resume":
+						return autoloop(ctx, true, "resumed");
+					default:
+						return say(ctx, `${PREFIX}: unknown /run ${sub}. Use: /run start | status | done <step> | retry <step> | stop [--now] | resume`, "warning");
+				}
+			} catch (error) {
+				say(ctx, `${PREFIX}: ${errorText(error)}`, "error");
+			}
+		},
+	});
+
+	pi.registerCommand("step", {
+		description: "Competition workflow: run exactly one step now",
+		handler: async (_args, ctx) => {
+			const e = getEngine(ctx);
+			const notReady = readiness(ctx);
+			if (notReady) return say(ctx, `${PREFIX}: ${notReady}`, "warning");
+			try {
+				say(ctx, `${PREFIX}: ${await drive("one")}`);
+			} catch (error) {
+				say(ctx, `${PREFIX}: ${errorText(error)}`, "error");
+			}
+			refreshStatus();
+			void e;
+		},
+	});
+
+	async function autoloop(ctx: ExtensionContext, on: boolean, verb: string): Promise<void> {
+		const e = getEngine(ctx);
+		const notReady = on ? readiness(ctx) : undefined;
+		if (notReady) return say(ctx, `${PREFIX}: ${notReady}`, "warning");
+		try {
+			e.setAutoloop(on);
+		} catch (error) {
+			return say(ctx, `${PREFIX}: ${errorText(error)}`, "error");
+		}
+		if (!on) {
+			schedule();
+			return say(ctx, `${PREFIX}: autoloop off; the step running now finishes. /step runs one step.`);
+		}
+		say(ctx, `${PREFIX}: ${verb}; it keeps going until it must wait or needs you (/run status, /autoloop off).`);
+		await continueLoop(ctx);
+	}
+
+	pi.registerCommand("autoloop", {
+		description: "Competition workflow: keep running steps by itself: /autoloop [on|off]",
+		getArgumentCompletions: (prefix) => ["on", "off"].filter((x) => x.startsWith(prefix.trim())).map((x) => ({ value: x, label: x })),
+		handler: async (args, ctx) => {
+			const v = args.trim() || "on";
+			if (v !== "on" && v !== "off") return say(ctx, `${PREFIX}: usage: /autoloop [on|off]`, "warning");
+			await autoloop(ctx, v === "on", "autoloop on");
+		},
+	});
+
+}

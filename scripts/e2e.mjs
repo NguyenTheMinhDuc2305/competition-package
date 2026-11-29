@@ -16,6 +16,9 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PKG = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// Fake agents for the workflow scenarios: a stand-in for custom-pi-subagent-package that answers
+// subagents:run by writing the result file the task names, as a real agent would (no model).
+const CALLS_NAME = "agent-calls.txt";
 // custom-pi-subagent-package in a sibling folder (optional): checks that it loads the copied agents.
 const SUBAGENTS = ["custom-pi-subagent-package", "pi-subagent-package"].map((n) => join(PKG, "..", n)).find((p) => existsSync(join(p, "extensions", "index.ts")));
 const KEEP = process.argv.includes("--keep");
@@ -56,6 +59,40 @@ for (const d of [agentDir, project]) mkdirSync(d, { recursive: true });
 writeFileSync(join(agentDir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: KEY } }));
 writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { anthropic: { baseUrl: upstream } } }));
 const prompts = join(project, ".pi", "prompts");
+const CALLS = join(root, CALLS_NAME);
+const FAKE_AGENTS = join(root, "fake-agents.mjs");
+writeFileSync(
+	FAKE_AGENTS,
+	`import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+const ROOT = ${JSON.stringify(root)};
+const answer = (key) => {
+	if (key.endsWith(".scout")) return { summary: "read the page", dataReady: true, metricName: "AUC", metricDirection: "max", codeCompetition: false, deadline: "2099-01-01T00:00:00Z", dailySubmissionLimit: 5 };
+	if (key.includes(".research")) return { summary: "ideas", proposals: ["proposal01"] };
+	if (key.includes(".critic")) return { summary: "verdicts", verdicts: [{ proposal: "proposal01", verdict: "accepted" }] };
+	if (key.includes(".plan")) return { summary: "run on colab", action: "run", proposal: "proposal01", location: "colab", reason: "needs a big GPU" };
+	if (key.includes(".solve")) return { summary: "implemented", commit: "abc123" };
+	if (key.includes(".train")) return { summary: "notebook ready", status: "needs_user", location: "colab", message: "Upload colab/r1.ipynb, fill the placeholders, run it, put the zip in .pi/competition/runs/" };
+	if (key.includes(".collect")) return { summary: "files verified", status: "ok", localPath: ".pi/competition/runs/r1", cv: 0.79, cleanup: { done: true, remaining: [] } };
+	if (key.includes(".review")) return { summary: "sound", verdict: "pass" };
+	if (key.includes(".submit")) return { summary: "submitted", status: "scored", lb: 0.8, rank: 2, top1: 0.85 };
+	return { summary: "checked", important: false };
+};
+export default function (pi) {
+	pi.registerTool({ name: "subagent", label: "subagent", description: "fake", parameters: { type: "object", properties: {} }, execute: async () => ({ content: [] }) });
+	pi.events.on("subagents:run", (req) => {
+		const m = /\`(\\.pi\\/competition\\/results\\/([^\`]+)\\.json)\`/.exec(req.task);
+		if (!m) return req.reply({ status: "failed", output: "", error: "no result path" });
+		appendFileSync(join(ROOT, ${JSON.stringify(CALLS_NAME)}), req.agent + ":" + m[2] + "\\n");
+		writeFileSync(join(ROOT, "last-task.md"), req.task);
+		const path = join(process.cwd(), m[1]);
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, JSON.stringify(answer(m[2])));
+		req.reply({ status: "done", output: "ok", agent: req.agent });
+	});
+}
+`,
+);
 
 // ---- run pi -----------------------------------------------------------------------------------
 const quote = (a) => (/[\s"&|<>^]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
@@ -69,7 +106,7 @@ function killTree(child) {
 }
 
 function pi(...args) {
-	const extra = args[0] === "+subagents" ? (args.shift(), ["-e", SUBAGENTS]) : [];
+	const extra = args[0] === "+subagents" ? (args.shift(), ["-e", SUBAGENTS]) : args[0] === "+fake-agents" ? (args.shift(), ["-e", FAKE_AGENTS]) : [];
 	const command = ["pi", "-e", PKG, ...extra, "--no-session", ...args].map(quote).join(" ");
 	return new Promise((ok) => {
 		const child = spawn(command, { shell: true, cwd: project, stdio: ["ignore", "pipe", "pipe"], env });
@@ -121,7 +158,7 @@ try {
 		["files are in .pi/prompts", files().join() === SEVEN.join()],
 		["agents are in .pi/agents", list(agentsDir).join() === EIGHT.join()],
 		["workflow files are in .pi/competition", list(workflowDir).join() === "proposal-template.md,resources.md"],
-		[".gitignore keeps docs/ and results local", /^docs\/$/m.test(gitignore()) && /^\.pi\/competition\/runs\/$/m.test(gitignore())],
+		[".gitignore keeps docs/ and the workflow files local", /^docs\/$/m.test(gitignore()) && /^\.pi\/competition\/$/m.test(gitignore())],
 		["explains project trust", /run \/trust, then \/reload/.test(out)],
 	]);
 
@@ -177,6 +214,58 @@ try {
 			["files copied by /init are not counted as earlier work", (inv.notes ?? []).length === 0 && (inv.code ?? []).every((f) => !f.startsWith(".pi"))],
 		];
 	});
+
+	// ---- the durable workflow, in separate Pi processes, with fake agents --------------------------
+	const state = () => JSON.parse(readFileSync(join(workflowDir, "state.json"), "utf8"));
+	const statuses = () => Object.fromEntries(state().steps.map((s) => [s.key, s.status]));
+	const agentCalls = () => (existsSync(CALLS) ? readFileSync(CALLS, "utf8").trim().split("\n").filter(Boolean) : []);
+
+	await scenario("12. /run start refuses an untrusted project", ["+fake-agents", "-p", "/run start https://www.kaggle.com/competitions/demo-comp --fresh"], (out) => [
+		["explains /trust", /cannot start: this project is not trusted/.test(out)],
+		["no state written", !existsSync(join(workflowDir, "state.json"))],
+	]);
+
+	await scenario("13. /run start (Kaggle URL): platform and slug from the URL, first step ready", ["+fake-agents", "--approve", "-p", "/run start https://www.kaggle.com/competitions/demo-comp --fresh"], (out) => [
+		["started", /workflow started for demo-comp \(kaggle\)\. First step: r0\.scout \(scout\)/.test(out)],
+		["state recorded", state().competition.slug === "demo-comp" && state().competition.platform === "kaggle" && statuses()["r0.scout"] === "pending"],
+		["workflow.json written with defaults", JSON.parse(readFileSync(join(workflowDir, "workflow.json"), "utf8")).debateTurns === 2],
+	]);
+
+	await scenario("14. /step runs exactly one step (a new Pi process takes over the lock)", ["+fake-agents", "--approve", "-p", "/step"], (out) => [
+		["the scout ran", /r0\.scout \(scout\): done/.test(out) && agentCalls().join() === "scout:r0.scout"],
+		["the task carried the goal and the result file", readFileSync(join(root, "last-task.md"), "utf8").includes("**Goal: rank 1") && readFileSync(join(root, "last-task.md"), "utf8").includes("`.pi/competition/results/r0.scout.json`")],
+		["the debate is next", statuses()["r0.research.t1"] === "pending"],
+	]);
+
+	await scenario("15. /autoloop on runs until a step needs the user (Colab)", ["+fake-agents", "--approve", "-p", "/autoloop on"], (out) => {
+		const s = statuses();
+		return [
+			["debate, plan, solve ran in order", agentCalls().slice(1).join() === "researcher:r0.research.t1,critic:r0.critic.t1,researcher:r0.research.t2,critic:r0.critic.t2,planner:r1.plan,solver:r1.solve,trainer:r1.train"],
+			["Colab training waits for the user", s["r1.train"] === "waiting_user" && /needs you: Upload colab\/r1\.ipynb/.test(out)],
+			["autoloop stays on", state().autoloop === true],
+		];
+	});
+
+	await scenario("16. /run status shows what waits for the user", ["+fake-agents", "--approve", "-p", "/run status"], (out) => [
+		["competition line", /Competition: demo-comp \(https:\/\/www\.kaggle\.com\/competitions\/demo-comp\) · kaggle · AUC \(max\)/.test(out)],
+		["waiting step with the instruction", /⏸ r1\.train \(trainer\) needs you: Upload colab\/r1\.ipynb.*\/run done r1\.train/.test(out)],
+		["no agent ran", agentCalls().length === 8],
+	]);
+
+	await scenario("17. /run done r1.train continues: collect, review, submit (scored) → Progress.md → next round", ["+fake-agents", "--approve", "-p", "/run done r1.train"], () => {
+		const s = statuses();
+		const progress = existsSync(join(project, "docs", "Progress.md")) ? readFileSync(join(project, "docs", "Progress.md"), "utf8") : "";
+		return [
+			["round 1 finished", s["r1.collect"] === "done" && s["r1.review"] === "done" && s["r1.submit"] === "done"],
+			["Progress.md from the recorded score", /Latest: LB \*\*0\.8\*\*, rank \*\*2\*\*, rank-1 score 0\.85/.test(progress) && existsSync(join(project, "docs", "assets", "progress-rank.svg"))],
+			["round 2 reached Colab again and waits", s["r2.train"] === "waiting_user" && state().round === 2],
+			["journal has every transition", readFileSync(join(workflowDir, "journal.jsonl"), "utf8").split("\n").filter(Boolean).length > 30],
+		];
+	});
+
+	await scenario("18. /run stop, then nothing runs", ["+fake-agents", "--approve", "-p", "/run stop"], (out) => [
+		["stopped", /stopped\. \/run resume continues/.test(out) && state().status === "stopped" && state().autoloop === false],
+	]);
 } finally {
 	server.close();
 	if (KEEP) console.log(`Kept: ${root}`);

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0]
+
+- **The durable multi-agent workflow** (DESIGN.md): `/run start|status|done|retry|stop|resume`, `/step`, `/autoloop`. Round 0 (scout, researcher ⇄ critic debate), then rounds of plan → solve → train → collect → cleanup → review → submit → score, with scheduled discussion checks and requests to the scout.
+- Durable state: `state.json` (atomic) and `journal.jsonl` per transition; a step interrupted by a crash or close runs again unless its valid result was already written; one Pi window drives a workflow (lock with heartbeat).
+- Each step's agent writes a JSON result that is validated before the step counts as done; invalid or missing results are retried with backoff and the problem, then the user is asked.
+- Waiting without model calls: sleeping steps with checkers (Kaggle kernel status, Kaggle submission score by idempotency key, SSH marker files, command, time) on a timer inside Pi; overdue checks run when Pi starts; autoloop continues by itself.
+- Training on SSH/Kaggle with download-and-verify before cleanup; cleanup as its own step; Colab hand-off with `/run done`; protected code-competition submission resources.
+- Autonomous submission with idempotency keys and daily-limit sleeping; `docs/Progress.md` with rank and score SVG charts from recorded results.
+- Stop conditions: rank 1 (configurable), N rounds without improvement after forced new research, the final deadline, the planner's decision.
+- Adopting a running competition: facts collected with code (git history, Kaggle submissions), then adopt-scout → adopt-research → critic → planner.
+- `.pi/competition/workflow.json` for the engine's numbers. `.gitignore` now keeps all of `.pi/competition/` local.
+- Agents: the JSON result rule; the submitter no longer edits `Progress.md`; the trainer reports a job check instead of waiting.
+- Requires custom-pi-subagent-package 0.4.0+ (`subagents:run`).
+
 ## [0.2.0]
 
 - Renamed to `custom-competition-package` (GitHub repository unchanged: `competition-package`).

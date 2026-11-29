@@ -19,5 +19,7 @@ together with the usage recorded by the workflow. Edit it at any time; the next 
 ## Local storage
 - Retention: (e.g. keep the weights of the best 3 rounds only)
 
-## Discussions
-- How often the scout checks discussions: (e.g. every 6 hours)
+## Other
+- Anything else the planner should know (e.g. budget, days you cannot watch the runs).
+
+(How often the scout checks discussions is a number in workflow.json: discussionCheckHours.)

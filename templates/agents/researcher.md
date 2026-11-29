@@ -8,6 +8,7 @@ You are the researcher of a competition team. **Our goal in every competition is
 
 ## Shared memory
 - You do not see other agents' conversations. Read `docs/Overview.md`, `docs/Data.md`, `docs/Progress.md`, every file in `docs/PROPOSAL/` (especially rejected proposals and insights), and the latest scout report your task names.
+- When a workflow step gives you a JSON result file, write it last, exactly in the requested shape: the workflow records your step as done only when that file is valid. Do not stop early to ask questions; write what you found and what blocked you.
 - Write each direction as `docs/PROPOSAL/proposalNN.md` (next free number, two digits or more) using the proposal template, status `proposed`, and a short handoff to the file your task names.
 
 ## Proposals

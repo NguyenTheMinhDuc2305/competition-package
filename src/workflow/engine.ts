@@ -1,0 +1,716 @@
+/**
+ * The durable competition workflow. Each step is run by one agent (through an injected runner, in
+ * Pi: custom-pi-subagent-package's subagents:run channel), which writes a JSON result; the engine
+ * records the step as done only when that result is valid, then creates the next steps.
+ *
+ *   round 0   scout (or adopt-scout → adopt-research) → researcher ⇄ critic debate → plan
+ *   round N   plan → solve → train ⏳ → collect → [cleanup] → review → submit → [report ⏳] → plan N+1
+ *             failed training / failed review → solve again (bounded), else the round is abandoned
+ *   schedule  discussions (scout) every few hours, or at once when an agent wrote a request
+ *
+ * Durable: state.json + journal.jsonl are written before and after every agent run; a step found
+ * "running" after a crash is re-run, unless its valid result was already written. Waiting (training,
+ * scores, quotas, retry backoff) is a "sleeping" step with a checker: plain commands, no model.
+ * No Pi imports.
+ */
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
+import { join } from "node:path";
+import { type CheckOutcome, type ExecRunner, parseCsv, runCheck } from "../engine/checkers.ts";
+import { readJson, RunStore, WORKFLOW_VERSION, writeFileAtomic } from "../engine/store.ts";
+import type { CheckSpec, Competition, RunState, Step, StepKind } from "../engine/types.ts";
+import { loadConfig, type WorkflowConfig, writeDefaultConfig } from "./config.ts";
+import { appendProgress, type ProgressEntry, writeProgressDocs } from "./progress.ts";
+import { validateResult } from "./results.ts";
+import { buildTask } from "./tasks.ts";
+
+export interface AgentRun {
+	status: "done" | "failed" | "aborted";
+	output: string;
+	error?: string;
+	model?: string;
+}
+export type AgentRunner = (agent: string, task: string, signal?: AbortSignal) => Promise<AgentRun>;
+export type Log = (message: string, level?: "info" | "warning" | "error") => void;
+
+export interface EngineDeps {
+	projectDir: string;
+	runAgent: AgentRunner;
+	exec: ExecRunner;
+	now?: () => Date;
+	log?: Log;
+	pid?: number;
+	isAlive?: (pid: number) => boolean;
+}
+
+export const AGENT_OF: Record<StepKind, string> = {
+	scout: "scout",
+	"adopt-scout": "scout",
+	discussions: "scout",
+	"adopt-research": "researcher",
+	research: "researcher",
+	critic: "critic",
+	plan: "planner",
+	solve: "solver",
+	train: "trainer",
+	collect: "trainer",
+	cleanup: "trainer",
+	review: "reviewer",
+	submit: "submitter",
+	report: "submitter",
+};
+
+const OPEN: ReadonlySet<Step["status"]> = new Set(["pending", "running", "sleeping", "waiting_user"]);
+const RETRY_BASE_SEC = 60;
+const REPORT_CHECK_SEC = 300;
+
+export class Engine {
+	readonly store: RunStore;
+	state: RunState | undefined;
+	#deps: EngineDeps;
+	#busy: Step | undefined;
+	#abort: AbortController | undefined;
+
+	constructor(deps: EngineDeps) {
+		this.#deps = deps;
+		this.store = new RunStore(deps.projectDir, { now: () => this.#now().getTime(), pid: deps.pid, isAlive: deps.isAlive });
+		this.state = this.store.load();
+	}
+
+	#now(): Date {
+		return this.#deps.now?.() ?? new Date();
+	}
+	#iso(offsetMs = 0): string {
+		return new Date(this.#now().getTime() + offsetMs).toISOString();
+	}
+	#log(message: string, level: "info" | "warning" | "error" = "info") {
+		this.#deps.log?.(message, level);
+	}
+
+	get config(): WorkflowConfig {
+		return loadConfig(this.store.path("workflow.json")).config;
+	}
+	get busy(): Step | undefined {
+		return this.#busy;
+	}
+
+	reload(): RunState | undefined {
+		if (!this.#busy) this.state = this.store.load();
+		return this.state;
+	}
+
+	// ---- lock -------------------------------------------------------------------------------------
+
+	/** Take the run's lock (one Pi process drives it). Throws when another live process holds it. */
+	lock(): void {
+		const got = this.store.acquire();
+		if (!got.ok) throw new Error(`another Pi window (pid ${got.holder.pid}) is running this workflow; use it, or close it first`);
+	}
+
+	// ---- start --------------------------------------------------------------------------------------
+
+	async start(options: { name: string; url?: string; platform: Competition["platform"]; slug?: string; adopt: boolean }): Promise<RunState> {
+		if (this.state && this.state.status === "active") throw new Error("a workflow is already running in this repository (/run status)");
+		this.lock();
+		writeDefaultConfig(this.store.path("workflow.json"));
+		for (const d of ["results", "handoff", "debate", "requests", "runs"]) mkdirSync(this.store.path(d), { recursive: true });
+		const now = this.#iso();
+		this.state = {
+			version: 1,
+			workflowVersion: WORKFLOW_VERSION,
+			createdAt: now,
+			updatedAt: now,
+			competition: { name: options.name, platform: options.platform, ...(options.url ? { url: options.url } : {}), ...(options.slug ? { slug: options.slug } : {}) },
+			status: "active",
+			autoloop: false,
+			adopt: options.adopt,
+			round: 0,
+			steps: [],
+			noImprovement: 0,
+			researchedInStreak: false,
+			protected: [],
+		};
+		if (options.adopt) await this.#collectAdoptFacts();
+		this.#add(options.adopt ? "adopt-scout" : "scout", 0, {});
+		this.store.save(this.state, "start", { competition: this.state.competition, adopt: options.adopt });
+		return this.state;
+	}
+
+	/** Facts for adopting, collected with code so the agents use real numbers. */
+	async #collectAdoptFacts(): Promise<void> {
+		const c = this.state!.competition;
+		const lines = ["# Facts collected by the workflow (code, not a model)", ""];
+		const git = await this.#deps.exec("git", ["log", "-n", "200", "--date=iso", "--pretty=format:%h %ad %s"], { timeoutMs: 20_000 });
+		lines.push("## Git history (newest first, up to 200)", "", git.code === 0 && git.stdout.trim() ? ["```", git.stdout.trim(), "```"].join("\n") : "not available", "");
+		if (c.platform === "kaggle" && c.slug) {
+			const subs = await this.#deps.exec("kaggle", ["competitions", "submissions", "-c", c.slug, "--csv"], { timeoutMs: 60_000 });
+			const rows = subs.code === 0 ? parseCsv(subs.stdout) : [];
+			lines.push("## Kaggle submissions", "");
+			if (rows.length > 0) {
+				const cols = Object.keys(rows[0]!);
+				lines.push(`| ${cols.join(" | ")} |`, `|${cols.map(() => "---").join("|")}|`, ...rows.map((r) => `| ${cols.map((k) => (r[k] ?? "").replace(/\|/g, "\\|")).join(" | ")} |`));
+			} else lines.push(`not available${subs.code !== 0 ? ` (${(subs.stderr || subs.stdout).trim().slice(0, 200)})` : ""}`);
+			lines.push("");
+		}
+		writeFileAtomic(this.store.path("adopt-facts.md"), `${lines.join("\n")}\n`);
+	}
+
+	// ---- steps ----------------------------------------------------------------------------------------
+
+	#add(kind: StepKind, round: number, input: Record<string, unknown>, name?: string, extra: Partial<Step> = {}): Step {
+		const base = `r${round}.${name ?? kind}`;
+		let key = base;
+		for (let n = 2; this.state!.steps.some((s) => s.key === key); n++) key = `${base}.${n}`;
+		const step: Step = { key, kind, agent: AGENT_OF[kind], round, input, status: "pending", createdAt: this.#iso(), retries: 0, ...extra };
+		this.state!.steps.push(step);
+		return step;
+	}
+
+	step(key: string): Step | undefined {
+		return this.state?.steps.find((s) => s.key === key);
+	}
+
+	#sleep(step: Step, reason: string, check: CheckSpec, everySec: number, firstAt?: string, deadline?: string) {
+		step.status = "sleeping";
+		step.wait = { reason, check, checkEverySec: everySec, nextCheckAt: firstAt ?? this.#iso(everySec * 1000), ...(deadline ? { deadline } : {}), checkErrors: 0 };
+	}
+
+	#waitUser(step: Step, action: string) {
+		step.status = "waiting_user";
+		step.userAction = action;
+		delete step.wait;
+		this.#log(`competition: ${step.key} needs you: ${action}`, "warning");
+	}
+
+	/** Re-queue a step to run its agent again (its old result can no longer be accepted). */
+	#requeue(step: Step) {
+		this.store.staleResult(step);
+		step.status = "pending";
+		delete step.wait;
+		delete step.userAction;
+	}
+
+	#stop(reason: string, status: "stopped" | "done" = "stopped") {
+		const s = this.state!;
+		s.status = status;
+		s.stopReason = reason;
+		s.autoloop = false;
+		this.#log(`competition: workflow ${status === "done" ? "finished" : "stopped"}: ${reason}`, status === "done" ? "info" : "warning");
+	}
+
+	// ---- choosing and running a step ---------------------------------------------------------------
+
+	nextRunnable(): Step | undefined {
+		const s = this.state;
+		if (!s || s.status !== "active" || this.#busy) return undefined;
+		return (
+			s.steps.find((x) => x.status === "running") ?? // interrupted by a crash or close
+			s.steps.find((x) => x.status === "pending" && x.kind === "discussions") ??
+			s.steps.find((x) => x.status === "pending")
+		);
+	}
+
+	/** Run one runnable step. Returns it, or undefined when nothing can run now. */
+	async runOne(): Promise<Step | undefined> {
+		this.reload();
+		if (!this.state) throw new Error("no workflow in this repository: /run start <competition url>");
+		this.lock();
+		await this.tick();
+		const step = this.nextRunnable();
+		if (!step) return undefined;
+		await this.#runStep(step);
+		return step;
+	}
+
+	/** Run steps until nothing can run now, the run stops, or autoloop is turned off (if `whileAutoloop`). */
+	async loop(options: { whileAutoloop: boolean } = { whileAutoloop: true }): Promise<number> {
+		let ran = 0;
+		for (;;) {
+			this.reload();
+			if (!this.state || this.state.status !== "active" || (options.whileAutoloop && !this.state.autoloop)) break;
+			const step = await this.runOne();
+			if (!step) break;
+			ran++;
+		}
+		return ran;
+	}
+
+	abortCurrent(): boolean {
+		if (!this.#abort) return false;
+		this.#abort.abort();
+		return true;
+	}
+
+	async #runStep(step: Step): Promise<void> {
+		const s = this.state!;
+		const interrupted = step.status === "running";
+		if (interrupted) {
+			// Crash after the agent wrote a valid result: accept it without running the agent again.
+			const got = this.store.readResult(step);
+			const valid = got.value ? validateResult(step.kind, got.value, step.input) : undefined;
+			if (valid?.ok) {
+				this.store.journal("recovered", { step: step.key });
+				this.#complete(step, valid.value);
+				this.store.save(s, "done", { step: step.key, recovered: true });
+				return;
+			}
+		}
+		this.store.staleResult(step);
+		step.status = "running";
+		step.startedAt = this.#iso();
+		this.store.save(s, "running", { step: step.key, agent: step.agent, interrupted });
+		this.#log(`competition: ${step.key} → ${step.agent}`);
+
+		const task = buildTask(step, {
+			state: s,
+			config: this.config,
+			now: this.#now(),
+			resultPath: `.pi/competition/results/${step.key}.json`,
+			interrupted,
+			...(step.kind === "discussions" ? { requests: this.pendingRequests() } : {}),
+		});
+		this.#busy = step;
+		this.#abort = new AbortController();
+		let run: AgentRun;
+		try {
+			run = await this.#deps.runAgent(step.agent, task, this.#abort.signal);
+		} catch (error) {
+			run = { status: "failed", output: "", error: error instanceof Error ? error.message : String(error) };
+		} finally {
+			const aborted = this.#abort.signal.aborted;
+			this.#busy = undefined;
+			this.#abort = undefined;
+			if (aborted) {
+				step.status = "pending";
+				step.error = "stopped by the user before finishing";
+				this.store.save(s, "aborted", { step: step.key });
+				this.#log(`competition: ${step.key} stopped; it runs again on /step or /run resume`, "warning");
+			}
+		}
+		if (step.status !== "running") return; // aborted
+
+		const got = this.store.readResult(step);
+		let problem: string | undefined;
+		if (got.value) {
+			const valid = validateResult(step.kind, got.value, step.input);
+			if (valid.ok) {
+				delete step.error;
+				this.#complete(step, valid.value);
+				this.store.save(s, (step.status as Step["status"]), { step: step.key, result: valid.value });
+				return;
+			}
+			problem = `the result file is invalid: ${valid.error}`;
+		} else problem = run.status !== "done" ? `the agent ${run.status}: ${run.error ?? "no details"}` : `${got.error} (the agent must write it last)`;
+		this.#fail(step, problem);
+		this.store.save(s, "attempt-failed", { step: step.key, problem, retries: step.retries });
+	}
+
+	#fail(step: Step, problem: string) {
+		step.retries++;
+		step.error = problem;
+		this.store.staleResult(step);
+		if (step.retries <= this.config.maxStepRetries) {
+			const backoff = RETRY_BASE_SEC * 2 ** (step.retries - 1);
+			this.#sleep(step, `retry ${step.retries}/${this.config.maxStepRetries} after: ${problem}`, { kind: "time" }, backoff);
+			this.#log(`competition: ${step.key} failed (${problem}); retrying in ${backoff}s`, "warning");
+		} else this.#waitUser(step, `failed ${step.retries} times: ${problem}. Fix the cause, then /run retry ${step.key}`);
+	}
+
+	// ---- what a valid result leads to ------------------------------------------------------------------
+
+	#done(step: Step) {
+		step.status = "done";
+		step.endedAt = this.#iso();
+		delete step.wait;
+		delete step.userAction;
+	}
+
+	#complete(step: Step, r: Record<string, unknown>) {
+		const s = this.state!;
+		step.result = r;
+		const i = step.input;
+		const cfg = this.config;
+		switch (step.kind) {
+			case "scout":
+			case "adopt-scout": {
+				this.#done(step);
+				const c = s.competition;
+				c.metricName = r.metricName as string;
+				c.metricDirection = r.metricDirection as "max" | "min";
+				c.codeCompetition = r.codeCompetition as boolean;
+				if (typeof r.deadline === "string") c.deadline = r.deadline;
+				if (typeof r.dailySubmissionLimit === "number") c.dailySubmissionLimit = r.dailySubmissionLimit;
+				s.discussionsNextAt = this.#iso(cfg.discussionCheckHours * 3_600_000);
+				if (step.kind === "scout") this.#startDebate(0, false);
+				else this.#add("adopt-research", 0, {});
+				return;
+			}
+			case "adopt-research":
+				this.#done(step);
+				this.#add("critic", 0, { turn: 1, final: true, debate: "" }, "critic.t1");
+				return;
+			case "research": {
+				this.#done(step);
+				const turn = Number(i.turn);
+				this.#add("critic", step.round, { ...i, turn, final: turn >= cfg.debateTurns }, `critic.t${turn}`);
+				return;
+			}
+			case "critic": {
+				this.#done(step);
+				const turn = Number(i.turn);
+				if (i.final !== true) {
+					this.#add("research", step.round, { ...i, turn: turn + 1 }, `research.t${turn + 1}`);
+					return;
+				}
+				if (s.round === 0) s.round = 1;
+				this.#add("plan", s.round, { forceResearchDone: i.forced === true });
+				return;
+			}
+			case "plan": {
+				this.#done(step);
+				const action = r.action as string;
+				if (action === "run") this.#add("solve", step.round, { proposal: r.proposal, location: r.location, planKey: step.key, attempt: 1 });
+				else if (action === "research") {
+					const debates = s.steps.filter((x) => x.round === step.round && x.kind === "research" && x.input.turn === 1).length;
+					if (debates >= 3) this.#stop(`the planner asked for research ${debates} times in round ${step.round} without running anything`);
+					else this.#startDebate(step.round, false);
+				} else if (action === "wait") {
+					const next = this.#add("plan", step.round, { ...i });
+					this.#sleep(next, `planner waits: ${r.reason as string}`, { kind: "time" }, 0, r.until as string);
+				} else this.#stop(`the planner stopped: ${r.reason as string}`);
+				return;
+			}
+			case "solve":
+				this.#done(step);
+				this.#add("train", step.round, { solveKey: step.key, proposal: i.proposal, location: i.location, planKey: i.planKey, attempt: i.attempt, commit: r.commit });
+				return;
+			case "train": {
+				const status = r.status as string;
+				if (status === "launched") {
+					const check = r.check as CheckSpec;
+					this.#sleep(step, `training on ${r.location as string}`, check, (r.checkEverySec as number | undefined) ?? cfg.defaultCheckEverySec, undefined, r.deadline as string | undefined);
+					return;
+				}
+				if (status === "needs_user") {
+					this.#waitUser(step, `${r.message as string} — then /run done ${step.key}`);
+					return;
+				}
+				this.#done(step);
+				this.#add("collect", step.round, { ...this.#carry(step), trainKey: step.key, trainingFailed: status === "failed" });
+				return;
+			}
+			case "collect": {
+				if (r.status === "failed") {
+					this.#waitUser(step, `downloading the results failed (${r.summary as string}); nothing was cleaned up. Download them into .pi/competition/runs/r${step.round}/ yourself or fix the cause, then /run done ${step.key}`);
+					return;
+				}
+				this.#done(step);
+				this.#recordUsage(step, r);
+				const cleanup = r.cleanup as { done: boolean; remaining: string[] };
+				const next = i.trainingFailed ? "fix" : "review";
+				const carry = { ...this.#carry(step), collectKey: step.key, cv: r.cv, next, reason: i.trainingFailed ? `training failed: ${r.summary as string}` : undefined };
+				if (!cleanup.done) this.#add("cleanup", step.round, { ...carry, remaining: cleanup.remaining });
+				else this.#proceed(step, carry);
+				return;
+			}
+			case "cleanup":
+				if (r.done !== true) {
+					this.#waitUser(step, `remote resources are still there: ${(r.remaining as string[]).join(", ") || "see the handoff"}. Delete them yourself, then /run done ${step.key}`);
+					return;
+				}
+				this.#done(step);
+				this.#proceed(step, i);
+				return;
+			case "review":
+				this.#done(step);
+				if (r.verdict === "pass") {
+					const key = `${s.competition.slug ?? s.competition.name.replace(/[^\w-]+/g, "-")}-r${step.round}-a${String(i.attempt)}`;
+					this.#add("submit", step.round, { ...this.#carry(step), reviewKey: step.key, key, cv: i.cv });
+				} else this.#fixOrAbandon(step, `review failed: ${r.summary as string}${Array.isArray(r.issues) ? ` (${(r.issues as string[]).join("; ")})` : ""}`);
+				return;
+			case "submit": {
+				this.#done(step);
+				for (const p of (r.protected as string[] | undefined) ?? []) if (!s.protected.includes(p)) s.protected.push(p);
+				const status = r.status as string;
+				if (status === "scored") this.#finishRound(step, { lb: r.lb as number, rank: r.rank as number | undefined, top1: r.top1 as number | undefined, cv: i.cv as number | undefined });
+				else if (status === "submitted") {
+					const report = this.#add("report", step.round, { ...this.#carry(step), submitKey: step.key, key: i.key, cv: i.cv });
+					this.#sleep(report, "waiting for the score", (r.check as CheckSpec | undefined) ?? { kind: "agent" }, (r.checkEverySec as number | undefined) ?? REPORT_CHECK_SEC);
+				} else if (status === "limit_reached") {
+					const again = this.#add("submit", step.round, { ...i });
+					this.#sleep(again, "daily submission limit reached", { kind: "time" }, 0, r.resetAt as string);
+				} else this.#finishRound(step, undefined, "the submitter skipped the submission");
+				return;
+			}
+			case "report": {
+				if (r.status === "pending") {
+					this.#sleep(step, "score not available yet", step.wait?.check ?? { kind: "agent" }, REPORT_CHECK_SEC);
+					return;
+				}
+				this.#done(step);
+				if (r.status === "scored") this.#finishRound(step, { lb: r.lb as number, rank: r.rank as number | undefined, top1: r.top1 as number | undefined, cv: (r.cv as number | undefined) ?? (i.cv as number | undefined) });
+				else this.#finishRound(step, undefined, `the submission failed: ${r.summary as string}`);
+				return;
+			}
+			case "discussions": {
+				this.#done(step);
+				s.discussionsNextAt = this.#iso(cfg.discussionCheckHours * 3_600_000);
+				for (const id of (r.handledRequests as string[] | undefined) ?? []) this.#archiveRequest(id);
+				if (r.important === true) this.#log(`competition: the scout flagged IMPORTANT discussion news (${step.key}); the planner reads it next round`, "warning");
+				return;
+			}
+		}
+	}
+
+	/** Inputs that follow an experiment from step to step. */
+	#carry(step: Step): Record<string, unknown> {
+		const { proposal, location, planKey, attempt } = step.input;
+		return { proposal, location, planKey, attempt };
+	}
+
+	#proceed(step: Step, carry: Record<string, unknown>) {
+		if (carry.next === "fix") this.#fixOrAbandon(step, String(carry.reason ?? "training failed"));
+		else this.#add("review", step.round, { ...this.#carry(step), collectKey: carry.collectKey, cv: carry.cv });
+	}
+
+	#fixOrAbandon(step: Step, reason: string) {
+		const attempt = Number(step.input.attempt ?? 1);
+		if (attempt < 1 + this.config.maxFixAttempts) this.#add("solve", step.round, { ...this.#carry(step), attempt: attempt + 1, fix: reason });
+		else this.#finishRound(step, undefined, `round ${step.round} abandoned after ${attempt} attempt(s): ${reason}`);
+	}
+
+	#startDebate(round: number, forced: boolean) {
+		const n = this.state!.steps.filter((x) => x.round === round && x.kind === "research" && x.input.turn === 1).length;
+		this.#add("research", round, { turn: 1, debate: n === 0 ? "" : `-${n + 1}`, forced }, "research.t1");
+	}
+
+	#finishRound(step: Step, score: { lb: number; rank?: number; top1?: number; cv?: number } | undefined, why?: string) {
+		const s = this.state!;
+		const cfg = this.config;
+		if (score) {
+			const entry: ProgressEntry = { at: this.#iso(), round: step.round, lb: score.lb, key: String(step.input.key ?? step.key) };
+			if (typeof step.input.proposal === "string") entry.proposal = step.input.proposal;
+			if (score.cv !== undefined) entry.cv = score.cv;
+			if (score.rank !== undefined) entry.rank = score.rank;
+			if (score.top1 !== undefined) entry.top1 = score.top1;
+			const all = appendProgress(this.store.path("progress.json"), entry);
+			writeProgressDocs(this.store.projectDir, s.competition, all, this.#now());
+			const better = !s.best || (s.competition.metricDirection === "min" ? score.lb < s.best.lb : score.lb > s.best.lb);
+			if (better) {
+				s.best = { lb: score.lb, round: step.round };
+				s.noImprovement = 0;
+				s.researchedInStreak = false;
+			} else s.noImprovement++;
+			this.#log(`competition: round ${step.round}: LB ${score.lb}${score.rank !== undefined ? `, rank ${score.rank}` : ""}${score.top1 !== undefined ? `, rank-1 ${score.top1}` : ""}${better ? " (new best)" : ""}`);
+			if (score.rank === 1 && cfg.stopAtRank1) {
+				this.#stop("rank 1 reached", "done");
+				return;
+			}
+		} else {
+			s.noImprovement++;
+			if (why) this.#log(`competition: ${why}`, "warning");
+		}
+		s.round = step.round + 1;
+		// N rounds without improvement → new research is forced; N more after it → stop and ask the user.
+		if (s.researchedInStreak && s.noImprovement >= 2 * cfg.noImprovementRounds) {
+			this.#stop(`no improvement for ${s.noImprovement} rounds, even after new research`);
+			return;
+		}
+		if (!s.researchedInStreak && s.noImprovement >= cfg.noImprovementRounds) {
+			s.researchedInStreak = true;
+			this.#startDebate(s.round, true);
+			return;
+		}
+		this.#add("plan", s.round, {});
+	}
+
+	#recordUsage(step: Step, r: Record<string, unknown>) {
+		const usage = r.usage as Record<string, unknown> | undefined;
+		const path = this.store.path("usage.json");
+		const all = readJson<Record<string, unknown>[]>(path) ?? [];
+		all.push({ at: this.#iso(), step: step.key, round: step.round, location: step.input.location, ...(usage ?? {}) });
+		writeFileAtomic(path, `${JSON.stringify(all, null, 2)}\n`);
+	}
+
+	// ---- requests to the scout -------------------------------------------------------------------------
+
+	pendingRequests(): { id: string; title: string }[] {
+		const dir = this.store.path("requests");
+		if (!existsSync(dir)) return [];
+		return readdirSync(dir, { withFileTypes: true })
+			.filter((e) => e.isFile() && /^q-[\w-]+\.md$/.test(e.name))
+			.map((e) => ({ id: e.name.replace(/\.md$/, ""), title: readFileSync(join(dir, e.name), "utf8").split(/\r?\n/).find((l) => l.trim())?.replace(/^#+\s*/, "").slice(0, 120) ?? "" }))
+			.sort((a, b) => a.id.localeCompare(b.id));
+	}
+
+	#archiveRequest(id: string) {
+		const from = this.store.path("requests", `${id}.md`);
+		if (!existsSync(from)) return;
+		mkdirSync(this.store.path("requests", "done"), { recursive: true });
+		renameSync(from, this.store.path("requests", "done", `${id}.md`));
+	}
+
+	// ---- time: checkers, schedule, deadline ----------------------------------------------------------
+
+	/** Wake due sleeping steps (checkers), schedule discussions, enforce the deadline. */
+	async tick(): Promise<void> {
+		const s = this.state;
+		if (!s || s.status !== "active") return;
+		const now = this.#now().getTime();
+		let changed = false;
+
+		if (s.competition.deadline && now > Date.parse(s.competition.deadline)) {
+			this.#stop(`the final deadline passed (${s.competition.deadline})`, "done");
+			this.store.save(s, "deadline");
+			return;
+		}
+
+		for (const step of s.steps) {
+			if (step.status !== "sleeping" || !step.wait || Date.parse(step.wait.nextCheckAt) > now) continue;
+			const outcome = await runCheck(step.wait.check, this.#deps.exec);
+			this.#onCheck(step, outcome);
+			changed = true;
+		}
+
+		const scouted = s.steps.some((x) => (x.kind === "scout" || x.kind === "adopt-scout") && x.status === "done");
+		const open = s.steps.some((x) => x.kind === "discussions" && OPEN.has(x.status));
+		if (scouted && !open && ((s.discussionsNextAt && now >= Date.parse(s.discussionsNextAt)) || this.pendingRequests().length > 0)) {
+			this.#add("discussions", s.round, {}, "discussions");
+			changed = true;
+		}
+		if (changed) this.store.save(s, "tick");
+	}
+
+	#onCheck(step: Step, outcome: CheckOutcome) {
+		const wait = step.wait!;
+		wait.lastCheck = { at: this.#iso(), outcome: outcome.state, ...(outcome.detail ? { detail: outcome.detail } : {}) };
+		const external = step.kind === "train";
+		if (outcome.state === "complete" || (outcome.state === "failed" && external)) {
+			if (external) {
+				this.#done(step);
+				this.#add("collect", step.round, { ...this.#carry(step), trainKey: step.key, trainingFailed: outcome.state === "failed" });
+				this.#log(`competition: training ${outcome.state === "failed" ? "FAILED" : "finished"} (${step.key}); collecting the results`, outcome.state === "failed" ? "warning" : "info");
+			} else {
+				if (step.kind === "report" && outcome.state === "complete" && outcome.data?.lb !== undefined) step.input = { ...step.input, lb: outcome.data.lb };
+				this.#requeue(step);
+			}
+			return;
+		}
+		if (outcome.state === "failed") {
+			// A score check reporting a failed submission: let the agent report it.
+			step.input = { ...step.input, checkFailed: outcome.detail ?? true };
+			this.#requeue(step);
+			return;
+		}
+		if (outcome.state === "unknown") {
+			wait.checkErrors = (wait.checkErrors ?? 0) + 1;
+			if (wait.checkErrors > this.config.maxCheckErrors) {
+				this.#waitUser(step, `could not check "${wait.reason}" ${wait.checkErrors} times (${outcome.detail}). Check it yourself, then /run done ${step.key} (or /run retry ${step.key})`);
+				return;
+			}
+		} else wait.checkErrors = 0;
+		if (wait.deadline && this.#now().getTime() > Date.parse(wait.deadline)) {
+			this.#waitUser(step, `still not finished at its deadline (${wait.deadline}): ${wait.reason}. Check it, then /run done ${step.key} or /run retry ${step.key}`);
+			return;
+		}
+		wait.nextCheckAt = this.#iso(wait.checkEverySec * 1000);
+	}
+
+	/** Earliest time a sleeping step or the discussion schedule needs attention. */
+	nextWakeAt(): number | undefined {
+		const s = this.state;
+		if (!s || s.status !== "active") return undefined;
+		const times = s.steps.filter((x) => x.status === "sleeping" && x.wait).map((x) => Date.parse(x.wait!.nextCheckAt));
+		if (s.discussionsNextAt && !s.steps.some((x) => x.kind === "discussions" && OPEN.has(x.status))) times.push(Date.parse(s.discussionsNextAt));
+		if (s.competition.deadline) times.push(Date.parse(s.competition.deadline) + 1000);
+		return times.length > 0 ? Math.min(...times) : undefined;
+	}
+
+	// ---- user actions ----------------------------------------------------------------------------------
+
+	/** The user finished what a waiting step asked for (Colab run, manual cleanup, manual check). */
+	userDone(key: string): string {
+		const s = this.state;
+		const step = this.step(key);
+		if (!s || !step) throw new Error(`no step ${key} (/run status lists them)`);
+		if (step.status !== "waiting_user" && step.status !== "sleeping") throw new Error(`${key} is ${step.status}, not waiting for you`);
+		this.lock();
+		if (step.kind === "train") {
+			this.#done(step);
+			this.#add("collect", step.round, { ...this.#carry(step), trainKey: step.key, trainingFailed: false, userRan: true });
+		} else if (step.kind === "cleanup") {
+			this.#done(step);
+			this.#proceed(step, step.input);
+		} else {
+			step.retries = 0;
+			delete step.error;
+			this.#requeue(step);
+		}
+		this.store.save(s, "user-done", { step: key });
+		return `${key}: continuing`;
+	}
+
+	/** Run a step's agent again (its earlier result is set aside). */
+	retry(key: string): string {
+		const s = this.state;
+		const step = this.step(key);
+		if (!s || !step) throw new Error(`no step ${key} (/run status lists them)`);
+		if (step.status === "running" && this.#busy?.key === key) throw new Error(`${key} is running now`);
+		if (step.status === "done") throw new Error(`${key} is done; later steps already used its result`);
+		this.lock();
+		step.retries = 0;
+		delete step.error;
+		this.#requeue(step);
+		this.store.save(s, "retry", { step: key });
+		return `${key}: will run again`;
+	}
+
+	setAutoloop(on: boolean) {
+		const s = this.state;
+		if (!s) throw new Error("no workflow in this repository: /run start <competition url>");
+		this.lock();
+		s.autoloop = on;
+		if (on && s.status === "stopped") {
+			s.status = "active";
+			delete s.stopReason;
+			s.noImprovement = 0;
+			s.researchedInStreak = false;
+			if (!s.steps.some((x) => OPEN.has(x.status))) this.#add("plan", Math.max(s.round, 1), {});
+		}
+		this.store.save(s, on ? "autoloop-on" : "autoloop-off");
+	}
+
+	stop(reason = "stopped by the user") {
+		const s = this.state;
+		if (!s) return;
+		this.lock();
+		this.#stop(reason);
+		this.store.save(s, "stop");
+	}
+
+	// ---- status -------------------------------------------------------------------------------------------
+
+	status(): string {
+		const s = this.state;
+		if (!s) return "No competition workflow in this repository. Start one: /run start <competition url> [--name <name>] [--fresh]";
+		const c = s.competition;
+		const t = (iso?: string) => (iso ? iso.slice(0, 16).replace("T", " ") : "?");
+		const lines = [
+			`Competition: ${c.name}${c.url ? ` (${c.url})` : ""} · ${c.platform}${c.codeCompetition ? " · code competition" : ""}${c.metricName ? ` · ${c.metricName} (${c.metricDirection})` : ""}${c.deadline ? ` · deadline ${t(c.deadline)}` : ""}`,
+			`Workflow: ${s.status}${s.stopReason ? ` (${s.stopReason})` : ""} · autoloop ${s.autoloop ? "on" : "off"} · round ${s.round}${s.best ? ` · best LB ${s.best.lb} (round ${s.best.round})` : ""}${s.noImprovement ? ` · ${s.noImprovement} round(s) without improvement` : ""}`,
+		];
+		const busy = this.#busy;
+		if (busy) lines.push(`Running now: ${busy.key} (${busy.agent})`);
+		const by = (st: Step["status"]) => s.steps.filter((x) => x.status === st);
+		for (const x of by("waiting_user")) lines.push(`⏸ ${x.key} (${x.agent}) needs you: ${x.userAction}`);
+		for (const x of by("sleeping")) lines.push(`⏳ ${x.key} (${x.agent}): ${x.wait?.reason} · next check ${t(x.wait?.nextCheckAt)}${x.wait?.lastCheck ? ` · last: ${x.wait.lastCheck.outcome}${x.wait.lastCheck.detail ? ` (${x.wait.lastCheck.detail.slice(0, 80)})` : ""}` : ""}`);
+		for (const x of by("pending")) lines.push(`▶ ${x.key} (${x.agent}) ready${x.error ? ` · last problem: ${x.error}` : ""}`);
+		for (const x of s.steps.filter((y) => y.status === "running" && y !== busy)) lines.push(`↻ ${x.key} (${x.agent}) was interrupted; runs again on /step or /run resume`);
+		if (s.discussionsNextAt) lines.push(`Next discussion check: ${t(s.discussionsNextAt)}${this.pendingRequests().length ? ` · ${this.pendingRequests().length} request(s) waiting` : ""}`);
+		const uncleaned = s.steps.filter((x) => (x.kind === "cleanup" || x.kind === "collect") && x.status === "waiting_user");
+		if (uncleaned.length) lines.push(`Not cleaned up yet: ${uncleaned.map((x) => x.key).join(", ")}`);
+		if (s.protected.length) lines.push(`Protected (never deleted): ${s.protected.join(", ")}`);
+		const done = s.steps.filter((x) => x.status === "done").slice(-8);
+		if (done.length) lines.push("Recent:", ...done.map((x) => `  ✓ ${x.key} (${x.agent})${typeof x.result?.summary === "string" ? `: ${x.result.summary.slice(0, 100)}` : ""}`));
+		return lines.join("\n");
+	}
+}

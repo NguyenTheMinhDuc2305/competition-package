@@ -14,7 +14,7 @@
  * At startup it warns when the packages the workflow relies on are not loaded:
  * custom-pi-subagent-package (the `subagent` tool) and custom-multi-account-package (`/pool`).
  *
- * The durable workflow engine described in DESIGN.md is not implemented yet.
+ * The durable workflow (/run, /step, /autoloop) is in ./workflow.ts; see DESIGN.md.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import { formatInventory, hasEarlierWork, scanProject } from "../src/adopt.ts";
 import { applyInit, asAgent, asCommand, asFile, ensureGitignore, formatInitReport, type InitGroup, listTemplates, planInit } from "../src/init.ts";
 import { missingPrerequisites } from "../src/prereqs.ts";
+import { registerWorkflow } from "./workflow.ts";
 
 const PREFIX = "competition";
 const templatesDir = (name: string) => fileURLToPath(new URL(`../templates/${name}/`, import.meta.url));
@@ -37,6 +38,8 @@ const GROUPS = [
 ] as const;
 
 export default function competition(pi: ExtensionAPI) {
+	registerWorkflow(pi);
+
 	/** Show in the TUI, or print when there is no UI (`pi -p "/init"`). */
 	const say = (ctx: ExtensionContext, message: string, level: "info" | "warning" | "error" = "info") => {
 		if (ctx.hasUI) ctx.ui.notify(message, level);
@@ -116,7 +119,7 @@ export default function competition(pi: ExtensionAPI) {
 						"Earlier work found in this repository (adopting a running competition):",
 						formatInventory(inventory),
 						`${dryRun ? "Would list" : "Listed"} in ${inventoryPath}.`,
-						"The agents read it to fill docs/ from what exists (the adopt step). The workflow engine that runs that step is not implemented yet; until then, ask the scout and researcher to do it.",
+						"`/run start <competition url>` then adopts it: the agents fill docs/ and rebuild the proposals from what exists, without changing your files.",
 					].join("\n");
 				}
 

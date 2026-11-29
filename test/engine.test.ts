@@ -1,0 +1,395 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { ExecRunner } from "../src/engine/checkers.ts";
+import type { Step } from "../src/engine/types.ts";
+import { type AgentRun, Engine } from "../src/workflow/engine.ts";
+
+type Script = (step: { key: string; kind: string; task: string }) => Record<string, unknown> | "nothing" | "throw";
+
+/** A project, a fake clock, fake commands and fake agents that answer by step kind. */
+function harness(scripts: Partial<Record<string, Script>>, exec: ExecRunner = async () => ({ code: 0, stdout: "", stderr: "" })) {
+	const dir = mkdtempSync(join(tmpdir(), "competition-engine-"));
+	let now = new Date("2026-12-01T00:00:00Z").getTime();
+	const tasks: { agent: string; key: string; task: string }[] = [];
+	let engine!: Engine;
+	const runAgent = async (agent: string, task: string): Promise<AgentRun> => {
+		const resultPath = /`(\.pi\/competition\/results\/([^`]+)\.json)`/.exec(task);
+		assert.ok(resultPath, "every task names its result file");
+		const key = resultPath[2]!;
+		const step = engine.step(key)!;
+		tasks.push({ agent, key, task });
+		const script = scripts[step.kind];
+		const out = script ? script({ key, kind: step.kind, task }) : { summary: `${step.kind} ok` };
+		if (out === "throw") return { status: "failed", output: "", error: "model error" };
+		if (out !== "nothing") {
+			mkdirSync(join(dir, ".pi", "competition", "results"), { recursive: true });
+			writeFileSync(join(dir, resultPath[1]!), JSON.stringify(out));
+		}
+		return { status: "done", output: "ok" };
+	};
+	const logs: string[] = [];
+	const make = (pid = 4242) => new Engine({ projectDir: dir, runAgent, exec, now: () => new Date(now), log: (m) => logs.push(m), pid, isAlive: (p) => p === pid });
+	engine = make();
+	return {
+		dir,
+		tasks,
+		logs,
+		get engine() {
+			return engine;
+		},
+		reopen(pid?: number) {
+			engine = make(pid);
+			return engine;
+		},
+		advance(ms: number) {
+			now += ms;
+		},
+		cleanup() {
+			rmSync(dir, { recursive: true, force: true });
+		},
+		keys: () => engine.state!.steps.map((s) => `${s.key}:${s.status}`),
+		last: () => engine.state!.steps.at(-1)!,
+	};
+}
+
+const SCOUT = { summary: "read", dataReady: true, metricName: "AUC", metricDirection: "max", codeCompetition: false, deadline: "2027-02-01T00:00:00Z", dailySubmissionLimit: 5 };
+const happy: Partial<Record<string, Script>> = {
+	scout: () => SCOUT,
+	research: () => ({ summary: "ideas", proposals: ["proposal01"] }),
+	critic: ({ task }) => (/FINAL turn/.test(task) ? { summary: "verdicts", verdicts: [{ proposal: "proposal01", verdict: "accepted" }] } : { summary: "critique" }),
+	plan: () => ({ summary: "run p01", action: "run", proposal: "proposal01", location: "kaggle", reason: "best idea" }),
+	solve: () => ({ summary: "implemented", commit: "abc123" }),
+	train: () => ({ summary: "launched", status: "launched", location: "kaggle", check: { kind: "kaggle-kernel", slug: "me/r1" }, checkEverySec: 600, remoteResources: ["dataset me/creds-r1", "kernel me/r1"] }),
+	collect: () => ({ summary: "downloaded", status: "ok", localPath: ".pi/competition/runs/r1", cv: 0.81, cleanup: { done: true, remaining: [] }, usage: { location: "kaggle", gpuHours: 2 } }),
+	review: () => ({ summary: "sound", verdict: "pass" }),
+	submit: () => ({ summary: "submitted", status: "submitted", check: { kind: "kaggle-submission", competition: "comp", key: "comp-r1-a1" } }),
+	report: () => ({ summary: "scored", status: "scored", lb: 0.8, rank: 3, top1: 0.83 }),
+};
+
+async function runUntil(h: ReturnType<typeof harness>, done: () => boolean, max = 60) {
+	for (let n = 0; n < max && !done(); n++) if (!(await h.engine.runOne())) return;
+}
+
+async function runUntilIdle(h: ReturnType<typeof harness>, max = 40) {
+	for (let n = 0; n < max; n++) if (!(await h.engine.runOne())) return;
+	throw new Error("did not settle");
+}
+
+test("a whole round: debate, plan, train on Kaggle (checker), collect, review, submit, score → progress docs, next round", async () => {
+	let kernel = "running";
+	const exec: ExecRunner = async (cmd, args) => {
+		if (cmd === "kaggle" && args[0] === "kernels") return { code: 0, stdout: `me/r1 has status "${kernel}"`, stderr: "" };
+		if (cmd === "kaggle" && args[0] === "competitions") return { code: 0, stdout: "fileName,date,description,status,publicScore,privateScore\nsub.csv,2026-12-01,comp-r1-a1,complete,0.8,\n", stderr: "" };
+		return { code: 1, stdout: "", stderr: "unexpected" };
+	};
+	const h = harness(happy, exec);
+	try {
+		await h.engine.start({ name: "Comp", url: "https://www.kaggle.com/competitions/comp", platform: "kaggle", slug: "comp", adopt: false });
+		await runUntilIdle(h);
+		assert.deepEqual(h.keys(), ["r0.scout:done", "r0.research.t1:done", "r0.critic.t1:done", "r0.research.t2:done", "r0.critic.t2:done", "r1.plan:done", "r1.solve:done", "r1.train:sleeping"]);
+		assert.equal(h.engine.state!.competition.metricDirection, "max", "the scout's facts are recorded");
+		assert.equal(h.engine.state!.competition.deadline, "2027-02-01T00:00:00Z");
+		assert.match(h.tasks.find((t) => t.key === "r0.critic.t2")!.task, /FINAL turn/);
+		assert.match(h.tasks[0]!.task, /\*\*Goal: rank 1 on the final \(private\) leaderboard\.\*\*/);
+
+		// Not finished yet: the step keeps sleeping, no agent is called.
+		h.advance(601_000);
+		assert.equal(await h.engine.runOne(), undefined);
+		assert.equal(h.engine.step("r1.train")!.wait!.lastCheck!.outcome, "running");
+
+		kernel = "complete";
+		h.advance(601_000);
+		await runUntilIdle(h);
+		assert.deepEqual(h.keys().slice(7), ["r1.train:done", "r1.collect:done", "r1.review:done", "r1.submit:done", "r1.report:sleeping"]);
+		assert.match(h.tasks.find((t) => t.key === "r1.submit")!.task, /Idempotency key for this submission: \*\*comp-r1-a1\*\*/);
+
+		h.advance(301_000);
+		await h.engine.runOne();
+		assert.match(h.tasks.find((t) => t.key === "r1.report")!.task, /Its public score is already known: 0\.8/, "the checker's score is handed to the agent");
+		assert.equal(h.last().key, "r2.plan");
+		assert.equal(h.last().status, "pending");
+		assert.equal(h.engine.state!.round, 2);
+		assert.deepEqual(h.engine.state!.best, { lb: 0.8, round: 1 });
+
+		const progress = readFileSync(join(h.dir, "docs", "Progress.md"), "utf8");
+		assert.match(progress, /Latest: LB \*\*0\.8\*\*, rank \*\*3\*\*, rank-1 score 0\.83 \(gap 0\.03\)/);
+		assert.match(progress, /\| 2026-12-01 \d\d:\d\d \| 1 \| proposal01 \| 0\.81 \| 0\.8 \| 3 \| 0\.83 \| 0\.03 \|/);
+		assert.ok(existsSync(join(h.dir, "docs", "assets", "progress-rank.svg")) && existsSync(join(h.dir, "docs", "assets", "progress-score.svg")));
+		const usage = JSON.parse(readFileSync(join(h.dir, ".pi", "competition", "usage.json"), "utf8"));
+		assert.equal(usage[0].gpuHours, 2);
+		const journal = readFileSync(join(h.dir, ".pi", "competition", "journal.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+		assert.ok(journal.some((e) => e.event === "running" && e.step === "r1.train") && journal.some((e) => e.event === "done" && e.step === "r1.review"));
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("crash recovery: a running step with a valid result is accepted without the agent; without one it re-runs, told it was interrupted", async () => {
+	const h = harness(happy);
+	try {
+		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
+		// Simulate: the scout ran and wrote its result, then Pi died before recording it.
+		const s = h.engine.state!;
+		s.steps[0]!.status = "running";
+		h.engine.store.save(s, "running");
+		mkdirSync(join(h.dir, ".pi", "competition", "results"), { recursive: true });
+		writeFileSync(join(h.dir, ".pi", "competition", "results", "r0.scout.json"), JSON.stringify(SCOUT));
+		const e = h.reopen(5151);
+		await e.runOne();
+		assert.equal(e.step("r0.scout")!.status, "done");
+		assert.equal(h.tasks.length, 0, "no agent was called for the recovered step");
+
+		// The researcher was running when Pi died, without a result.
+		e.step("r0.research.t1")!.status = "running";
+		e.store.save(e.state!, "running");
+		const e2 = h.reopen(6161);
+		await e2.runOne();
+		assert.match(h.tasks.at(-1)!.task, /This step was interrupted before/);
+		assert.equal(e2.step("r0.research.t1")!.status, "done");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("a missing or invalid result is retried with backoff and the problem; then the user is asked", async () => {
+	const answers: ReturnType<Script>[] = ["nothing", { summary: "x" }, "throw", SCOUT];
+	const h = harness({ ...happy, scout: () => answers.shift()! });
+	try {
+		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
+		await h.engine.runOne();
+		let step = h.engine.step("r0.scout")!;
+		assert.equal(step.status, "sleeping");
+		assert.match(step.error!, /no result file/);
+		assert.equal(await h.engine.runOne(), undefined, "backoff: not yet");
+		h.advance(61_000);
+		await h.engine.runOne();
+		step = h.engine.step("r0.scout")!;
+		assert.match(h.tasks.at(-1)!.task, /The previous attempt of this step had a problem:.*no result file/);
+		assert.match(step.error!, /invalid: dataReady must be true or false/);
+		h.advance(121_000);
+		await h.engine.runOne();
+		step = h.engine.step("r0.scout")!;
+		assert.equal(step.status, "waiting_user");
+		assert.match(step.userAction!, /failed 3 times: the agent failed: model error.*\/run retry r0\.scout/);
+		h.engine.retry("r0.scout");
+		await h.engine.runOne();
+		assert.equal(h.engine.step("r0.scout")!.status, "done");
+	} finally {
+		h.cleanup();
+	}
+});
+
+async function toTrain(h: ReturnType<typeof harness>) {
+	await h.engine.start({ name: "Comp", platform: "other", adopt: false });
+	await runUntilIdle(h);
+}
+
+test("Colab: the trainer prepares the notebook, the workflow waits for the user, /run done continues", async () => {
+	const h = harness({
+		...happy,
+		plan: () => ({ summary: "colab", action: "run", proposal: "proposal01", location: "colab", reason: "needs A100 80GB" }),
+		train: () => ({ summary: "notebook ready", status: "needs_user", location: "colab", message: "Fill the placeholders in colab/r1.ipynb, run it, put the zip in .pi/competition/runs/r1/" }),
+	});
+	try {
+		await toTrain(h);
+		const train = h.engine.step("r1.train")!;
+		assert.equal(train.status, "waiting_user");
+		assert.match(train.userAction!, /Fill the placeholders.*\/run done r1\.train/);
+		assert.match(h.tasks.find((t) => t.key === "r1.train")!.task, /Colab: do NOT run it/);
+		h.engine.userDone("r1.train");
+		await h.engine.runOne();
+		assert.equal(h.engine.step("r1.collect")!.status, "done");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("cleanup is mandatory: what collect left is cleaned by its own step; if that fails, the user is asked and review waits", async () => {
+	let cleaned = false;
+	const h = harness({
+		...happy,
+		train: () => ({ summary: "done", status: "completed", location: "ssh" }),
+		collect: () => ({ summary: "downloaded", status: "ok", localPath: "x", cv: 0.8, cleanup: { done: false, remaining: ["ssh:/runs/r1-x"] } }),
+		cleanup: () => ({ summary: cleaned ? "deleted" : "permission denied", done: cleaned, remaining: cleaned ? [] : ["ssh:/runs/r1-x"] }),
+	});
+	try {
+		await toTrain(h);
+		assert.equal(h.engine.step("r1.cleanup")!.status, "waiting_user");
+		assert.match(h.engine.step("r1.cleanup")!.userAction!, /ssh:\/runs\/r1-x/);
+		assert.equal(h.engine.step("r1.review"), undefined, "nothing continues before cleanup");
+		assert.match(h.engine.status(), /Not cleaned up yet: r1\.cleanup/);
+		h.engine.userDone("r1.cleanup");
+		await h.engine.runOne();
+		assert.equal(h.engine.step("r1.review")!.status, "done");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("a failed download is never cleaned up: the user is asked", async () => {
+	const h = harness({ ...happy, train: () => ({ summary: "done", status: "completed", location: "kaggle" }), collect: () => ({ summary: "network down", status: "failed", localPath: "x", cleanup: { done: false, remaining: ["kernel"] } }) });
+	try {
+		await toTrain(h);
+		const c = h.engine.step("r1.collect")!;
+		assert.equal(c.status, "waiting_user");
+		assert.match(c.userAction!, /downloading the results failed .*nothing was cleaned up/);
+		assert.equal(h.engine.step("r1.cleanup"), undefined);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("a failed review sends the solver back (bounded), then the round is abandoned and counts as no improvement", async () => {
+	const h = harness({ ...happy, train: () => ({ summary: "done", status: "completed", location: "ssh" }), review: () => ({ summary: "leak", verdict: "fail", issues: ["target leak in fold split"] }) });
+	try {
+		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
+		await runUntil(h, () => h.engine.step("r2.plan") !== undefined);
+		const solves = h.engine.state!.steps.filter((s: Step) => s.kind === "solve");
+		assert.equal(solves.length, 3, "1 + maxFixAttempts (2)");
+		assert.match(h.tasks.find((t) => t.key === "r1.solve.2")!.task, /fix attempt 2 of this round\. Problem to fix: review failed: leak \(target leak in fold split\)/);
+		assert.equal(h.last().key, "r2.plan");
+		assert.equal(h.engine.state!.noImprovement, 1);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("stops: rank 1 reached; and no improvement even after forced new research", async () => {
+	const h1 = harness({ ...happy, train: () => ({ summary: "done", status: "completed", location: "ssh" }), submit: () => ({ summary: "scored", status: "scored", lb: 0.9, rank: 1, top1: 0.9 }) });
+	try {
+		await toTrain(h1);
+		assert.equal(h1.engine.state!.status, "done");
+		assert.equal(h1.engine.state!.stopReason, "rank 1 reached");
+	} finally {
+		h1.cleanup();
+	}
+
+	const h = harness({ ...happy, train: () => ({ summary: "done", status: "completed", location: "ssh" }), submit: () => ({ summary: "scored", status: "scored", lb: 0.5, rank: 9 }) });
+	try {
+		mkdirSync(join(h.dir, ".pi", "competition"), { recursive: true });
+		writeFileSync(join(h.dir, ".pi", "competition", "workflow.json"), JSON.stringify({ noImprovementRounds: 2, debateTurns: 1 }));
+		await toTrain(h);
+		const s = h.engine.state!;
+		assert.equal(s.status, "stopped");
+		// round 1 sets the best; rounds 2-3 do not improve → research forced; rounds 4-5 neither → stop
+		assert.match(s.stopReason!, /no improvement for 4 rounds, even after new research/);
+		assert.equal(s.steps.filter((x) => x.kind === "submit").length, 5);
+		const forced = s.steps.find((x) => x.kind === "research" && x.input.forced === true)!;
+		assert.ok(forced, "new research was forced first");
+		const planAfter = s.steps.find((x) => x.kind === "plan" && x.input.forceResearchDone === true)!;
+		assert.match(h.tasks.find((t) => t.key === planAfter.key)!.task, /prefer a clearly different direction/);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("daily submission limit: the submit step sleeps until the reset, with the same key", async () => {
+	let first = true;
+	const h = harness({
+		...happy,
+		train: () => ({ summary: "done", status: "completed", location: "ssh" }),
+		submit: () => (first ? ((first = false), { summary: "limit", status: "limit_reached", resetAt: "2026-12-02T00:00:00Z" }) : { summary: "scored", status: "scored", lb: 0.7 }),
+	});
+	try {
+		await toTrain(h);
+		const again = h.engine.step("r1.submit.2")!;
+		assert.equal(again.status, "sleeping");
+		assert.equal(again.wait!.nextCheckAt, "2026-12-02T00:00:00Z");
+		assert.equal(again.input.key, h.engine.step("r1.submit")!.input.key);
+		h.advance(25 * 3_600_000);
+		await runUntil(h, () => h.engine.step("r1.submit.2")!.status === "done");
+		assert.equal(h.engine.step("r1.submit.2")!.status, "done");
+		assert.equal(h.engine.state!.best?.lb, 0.7);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("discussions: scheduled after the interval, and at once when an agent wrote a request; handled requests are archived", async () => {
+	const h = harness({ ...happy, plan: () => ({ summary: "wait", action: "wait", until: "2026-12-05T00:00:00Z", reason: "SSH only at night" }), discussions: () => ({ summary: "posted", important: true, handledRequests: ["q-001"] }) });
+	try {
+		await toTrain(h);
+		assert.equal(h.last().status, "sleeping", "the planner's wait is a sleeping plan step");
+		assert.equal(h.engine.step("r1.discussions"), undefined);
+		writeFileSync(join(h.dir, ".pi", "competition", "requests", "q-001.md"), "# May we use external weather data?\n");
+		await h.engine.runOne();
+		const task = h.tasks.find((t) => t.key === "r1.discussions")!.task;
+		assert.match(task, /q-001: May we use external weather data\?/);
+		assert.ok(existsSync(join(h.dir, ".pi", "competition", "requests", "done", "q-001.md")));
+		assert.ok(h.logs.some((l) => /IMPORTANT discussion news/.test(l)));
+		h.advance(6 * 3_600_000 + 1000);
+		await h.engine.runOne();
+		assert.ok(h.engine.step("r1.discussions.2"), "scheduled again after discussionCheckHours");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("checker errors are retried, then the user is asked; the deadline stops the run", async () => {
+	const h = harness(happy, async () => ({ code: 1, stdout: "", stderr: "403 Forbidden" }));
+	try {
+		mkdirSync(join(h.dir, ".pi", "competition"), { recursive: true });
+		writeFileSync(join(h.dir, ".pi", "competition", "workflow.json"), JSON.stringify({ maxCheckErrors: 1, debateTurns: 1 }));
+		await toTrain(h);
+		h.advance(601_000);
+		await h.engine.runOne();
+		assert.equal(h.engine.step("r1.train")!.status, "sleeping");
+		h.advance(601_000);
+		await h.engine.runOne();
+		assert.equal(h.engine.step("r1.train")!.status, "waiting_user");
+		assert.match(h.engine.step("r1.train")!.userAction!, /could not check .*403 Forbidden/);
+		h.advance(90 * 24 * 3_600_000);
+		await h.engine.runOne();
+		assert.equal(h.engine.state!.status, "done");
+		assert.match(h.engine.state!.stopReason!, /final deadline passed/);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("one Pi process drives a run: another live process is refused; a dead one is taken over", async () => {
+	const h = harness(happy);
+	try {
+		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
+		const other = new Engine({ projectDir: h.dir, runAgent: async () => ({ status: "done", output: "" }), exec: async () => ({ code: 0, stdout: "", stderr: "" }), pid: 999, isAlive: () => true });
+		await assert.rejects(other.runOne(), /another Pi window \(pid 4242\) is running this workflow/);
+		const taker = new Engine({ projectDir: h.dir, runAgent: async () => ({ status: "done", output: "" }), exec: async () => ({ code: 0, stdout: "", stderr: "" }), pid: 999, isAlive: (pid) => pid !== 4242 });
+		taker.lock();
+		assert.equal(taker.store.readLock()!.pid, 999);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("adopting: facts are collected with code, then adopt-scout → adopt-research → critic (final) → plan", async () => {
+	const exec: ExecRunner = async (cmd) =>
+		cmd === "git" ? { code: 0, stdout: "abc1234 2026-11-01 first model\ndef5678 2026-11-10 lgbm", stderr: "" } : { code: 0, stdout: "fileName,date,description,status,publicScore\na.csv,2026-11-11,v1,complete,0.77\n", stderr: "" };
+	const h = harness({ ...happy, "adopt-scout": () => ({ ...SCOUT, pastSubmissions: 1 }), "adopt-research": () => ({ summary: "rebuilt", proposals: ["proposal01", "proposal02"] }) }, exec);
+	try {
+		await h.engine.start({ name: "Comp", platform: "kaggle", slug: "comp", adopt: true });
+		const facts = readFileSync(join(h.dir, ".pi", "competition", "adopt-facts.md"), "utf8");
+		assert.match(facts, /def5678 2026-11-10 lgbm/);
+		assert.match(facts, /\| a\.csv \| 2026-11-11 \| v1 \| complete \| 0\.77 \|/);
+		for (let n = 0; n < 4; n++) await h.engine.runOne();
+		assert.deepEqual(h.keys().slice(0, 4), ["r0.adopt-scout:done", "r0.adopt-research:done", "r0.critic.t1:done", "r1.plan:done"]);
+		assert.match(h.tasks[0]!.task, /adopting a running competition — never overwrite or delete the user's files/);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("status shows what runs, waits and needs the user", async () => {
+	const h = harness(happy, async () => ({ code: 0, stdout: "running", stderr: "" }));
+	try {
+		await toTrain(h);
+		const text = h.engine.status();
+		assert.match(text, /Competition: Comp · other · AUC \(max\) · deadline 2027-02-01 00:00/);
+		assert.match(text, /⏳ r1\.train \(trainer\): training on kaggle · next check/);
+		assert.match(text, /✓ r1\.solve \(solver\): implemented/);
+	} finally {
+		h.cleanup();
+	}
+});

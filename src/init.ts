@@ -102,15 +102,8 @@ export const asFile = (name: string) => name;
 
 // ---- .gitignore -----------------------------------------------------------------------------------
 
-/** Paths of the workflow that stay on this machine: shared docs, results, state, inventory. */
-export const GITIGNORE_ENTRIES = [
-	"docs/",
-	".pi/competition/runs/",
-	".pi/competition/state.json",
-	".pi/competition/journal.jsonl",
-	".pi/competition/lock.json",
-	".pi/competition/adopt-inventory.json",
-] as const;
+/** Paths of the workflow that stay on this machine: shared docs, and everything the workflow keeps (results, state, handoffs, debates). */
+export const GITIGNORE_ENTRIES = ["docs/", ".pi/competition/"] as const;
 const GITIGNORE_HEADER = "# custom-competition-package: local-only workflow files (shared docs, results, state)";
 
 /** `docs`, `/docs`, `docs/` and `/docs/` all ignore the same folder for our purpose. */
