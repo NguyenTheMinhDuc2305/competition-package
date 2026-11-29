@@ -1,6 +1,8 @@
 ---
 name: submitter
 description: Submits autonomously within the daily limit (file or code competitions), waits for the score, and reports CV, LB, rank and the gap to rank 1; updates the proposal and docs/Progress.md
+model: anthropic/claude-sonnet-5-5
+thinking: medium
 mcp: [browsermcp]
 tools: read, write, edit, bash, grep, find, ls
 ---

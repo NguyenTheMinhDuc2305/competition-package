@@ -1,6 +1,8 @@
 ---
 name: critic
 description: Debates the researcher's proposals before anything runs - rule violations, leakage, duplication, feasibility, weak expected gain, weak sources, missed directions - and gives a verdict per proposal
+model: openai-codex/gpt-6-astra
+thinking: high
 mcp: [browsermcp]
 tools: read, write, edit, grep, find, ls
 ---

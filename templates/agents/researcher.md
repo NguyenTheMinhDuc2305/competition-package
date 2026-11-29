@@ -1,6 +1,8 @@
 ---
 name: researcher
 description: Proposes research directions (proposals) most likely to close the gap to rank 1, grounded in sources, past insights and discussions; defends or revises them in the debate with the critic
+model: anthropic/claude-fable-5-2
+thinking: high
 mcp: [browsermcp]
 tools: read, write, edit, grep, find, ls
 ---

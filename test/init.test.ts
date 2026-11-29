@@ -151,8 +151,19 @@ test("the shipped agents: the eight roles, valid frontmatter, the rank-1 goal an
 		["critic.md", "planner.md", "researcher.md", "reviewer.md", "scout.md", "solver.md", "submitter.md", "trainer.md"],
 	);
 	const browsing = new Set(["scout", "researcher", "critic", "submitter"]);
+	const models: Record<string, [string, string]> = {
+		researcher: ["anthropic/claude-fable-5-2", "high"],
+		critic: ["openai-codex/gpt-6-astra", "high"],
+		planner: ["anthropic/claude-opus-5-5", "high"],
+		solver: ["anthropic/claude-opus-5-5", "high"],
+		reviewer: ["openai-codex/gpt-6-astra", "high"],
+		scout: ["anthropic/claude-sonnet-5-5", "medium"],
+		trainer: ["anthropic/claude-sonnet-5-5", "medium"],
+		submitter: ["anthropic/claude-sonnet-5-5", "medium"],
+	};
 	for (const t of shipped) {
-		const { frontmatter, body } = parseFrontmatter<{ name?: string; description?: string; mcp?: unknown; tools?: string }>(lf(t.content));
+		const { frontmatter, body } = parseFrontmatter<{ name?: string; description?: string; mcp?: unknown; tools?: string; model?: string; thinking?: string }>(lf(t.content));
+		assert.deepEqual([frontmatter.model, frontmatter.thinking], models[frontmatter.name!], `${t.name}: model and thinking per role`);
 		assert.equal(frontmatter.name, asAgent(t.name), `${t.name}: name matches the file`);
 		assert.ok(typeof frontmatter.description === "string" && frontmatter.description.length > 20, `${t.name}: description`);
 		assert.ok(typeof frontmatter.tools === "string" && frontmatter.tools.includes("read"), `${t.name}: tools allowlist`);

@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.2]
+
+- Each agent has its own model and thinking level: researcher `anthropic/claude-fable-5-2` (high), critic `openai-codex/gpt-6-astra` (high), planner and solver `anthropic/claude-opus-5-5` (high), reviewer `openai-codex/gpt-6-astra` (high), scout, trainer and submitter `anthropic/claude-sonnet-5-5` (medium). Before, every agent followed the main session's model and thinking. Change them in `.pi/agents/` or with `/agent-model`; run `/init --force` in repositories initialised earlier.
+
 ## [0.3.1]
 
 - Live progress panel above the editor while a workflow step's agent works: step, agent, elapsed time, purpose, model/account/pool (and account switches), the latest actions (the running one marked), usage. Refreshed every second; removed when the step ends.

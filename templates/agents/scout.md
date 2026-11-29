@@ -1,6 +1,8 @@
 ---
 name: scout
 description: Competition intelligence and data - reads the competition page, rules and discussions (BrowserMCP), downloads and processes data to MinIO, writes docs/Overview.md and docs/Data.md, posts questions for other agents and tracks replies
+model: anthropic/claude-sonnet-5-5
+thinking: medium
 mcp: [browsermcp]
 tools: read, write, edit, bash, grep, find, ls
 ---

@@ -64,7 +64,7 @@ pi install git:github.com/NguyenTheMinhDuc2305/competition-package
 pi update --extensions
 
 # Optional: pin released versions (e.g. to keep one version during a competition)
-pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.1
+pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.2
 
 # Check
 pi list
@@ -166,16 +166,23 @@ The prompts `/brief`, `/plan`, `/solve`, `/test`, `/review`, `/research`, `/subm
 
 Every agent's instructions state the goal (**rank 1**). Agents never read each other's conversations; they share knowledge through files.
 
-| Agent | Role | Browser |
-|---|---|---|
-| scout | Competition page, rules, timeline; downloads and processes the data to MinIO; `Overview.md`, `Data.md`; discussions on schedule; posts the questions other agents ask for | yes |
-| researcher | Proposals likely to close the gap to rank 1; defends or revises them in the debate | yes |
-| critic | Challenges proposals before anything runs (rules, leakage, duplicates, feasibility, expected gain); verdict per proposal | yes |
-| planner | Picks the next proposal and where to train, rejects weak ones, asks for research, or waits | |
-| solver | Implements the experiment (W&B logging), pushes to GitHub | |
-| trainer | Launches training on SSH/Kaggle, prepares Colab notebooks, downloads and verifies results, cleans up | |
-| reviewer | Checks results: validation, leakage, overfitting, rules; writes insights | |
-| submitter | Submits within the daily limit; reports score, rank and the gap to rank 1 | yes |
+| Agent | Role | Model · thinking | Browser |
+|---|---|---|---|
+| scout | Competition page, rules, timeline; downloads and processes the data to MinIO; `Overview.md`, `Data.md`; discussions on schedule; posts the questions other agents ask for | `anthropic/claude-sonnet-5-5` · medium | yes |
+| researcher | Proposals likely to close the gap to rank 1; defends or revises them in the debate | `anthropic/claude-fable-5-2` · high | yes |
+| critic | Challenges proposals before anything runs (rules, leakage, duplicates, feasibility, expected gain); verdict per proposal | `openai-codex/gpt-6-astra` · high | yes |
+| planner | Picks the next proposal and where to train, rejects weak ones, asks for research, or waits | `anthropic/claude-opus-5-5` · high | |
+| solver | Implements the experiment (W&B logging), pushes to GitHub | `anthropic/claude-opus-5-5` · high | |
+| trainer | Launches training on SSH/Kaggle, prepares Colab notebooks, downloads and verifies results, cleans up | `anthropic/claude-sonnet-5-5` · medium | |
+| reviewer | Checks results: validation, leakage, overfitting, rules; writes insights | `openai-codex/gpt-6-astra` · high | |
+| submitter | Submits within the daily limit; reports score, rank and the gap to rank 1 | `anthropic/claude-sonnet-5-5` · medium | yes |
+
+Why: the strongest models where a mistake costs a whole round (planning, code, ideas); a different provider for the critic and the reviewer, so they do not share the blind spots of the agents they check; Sonnet with medium thinking for the agents that mostly run tools (browsing, CLIs, uploads), which saves quota.
+
+- The critic and the reviewer need an **OpenAI Codex** login (`/login`), the others an **Anthropic** login. A missing login makes that step fail with "not logged in" and, after retries, ask you.
+- With custom-multi-account-package each agent takes an account from its model's pool (`/pool`), so the Codex quota is used mainly by the critic and the reviewer: watch `/usage`.
+- **Change them** per project in `.pi/agents/<agent>.md` (`model:`, `thinking:`), or on this machine for every project with `/agent-model <agent> <provider/model[:thinking]>` (this wins over the file; `/agent-model <agent> reset` undoes it). `/agents` shows what each agent uses and why.
+- Repositories initialised before this version have agents without a model (they follow your session's model): run `/init --force` to get the new files (your edited ones are kept as `.bak`).
 
 ## Files
 
