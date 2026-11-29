@@ -101,6 +101,10 @@ test("a whole round: debate, plan, train on Kaggle (checker), collect, review, s
 		h.advance(601_000);
 		assert.equal(await h.engine.runOne(), undefined);
 		assert.equal(h.engine.step("r1.train")!.wait!.lastCheck!.outcome, "running");
+		assert.ok(
+			h.logs.some((l) => /^competition: ⏳ r1\.train \(trainer\): training on kaggle — still running \(me\/r1 has status "running"\) at \d\d:\d\d; next check \d\d:\d\d$/.test(l)),
+			"every check says what it saw and when the next one is",
+		);
 
 		kernel = "complete";
 		h.advance(601_000);

@@ -637,6 +637,8 @@ export class Engine {
 			return;
 		}
 		wait.nextCheckAt = this.#iso(wait.checkEverySec * 1000);
+		const seen = outcome.state === "unknown" ? `could not check (${outcome.detail.slice(0, 100)})` : `still running${outcome.detail ? ` (${outcome.detail.replace(/\s+/g, " ").slice(0, 100)})` : ""}`;
+		this.#log(`competition: ⏳ ${step.key} (${step.agent}): ${wait.reason} — ${seen} at ${clock(this.#now().getTime())}; next check ${clock(wait.nextCheckAt)}`);
 	}
 
 	/** Earliest time a sleeping step or the discussion schedule needs attention. */

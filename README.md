@@ -64,7 +64,7 @@ pi install git:github.com/NguyenTheMinhDuc2305/competition-package
 pi update --extensions
 
 # Optional: pin released versions (e.g. to keep one version during a competition)
-pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.3
+pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.4
 
 # Check
 pi list
@@ -142,7 +142,10 @@ Step, agent, elapsed time and purpose; model and account (and any account switch
 ```text
 competition: ✓ r0.scout (scout) done after 12m03s: Overview.md and Data.md written; data on MinIO — next: r0.research.t1 (researcher)
 competition: ⏳ r1.train (trainer) after 2m10s: training on kaggle; next check 14:15
+competition: ⏳ r1.train (trainer): training on kaggle — still running at 14:15; next check 14:30
 ```
+
+While a step waits (training, a score), every check adds one line with what it saw and when the next check is.
 
 Each agent's full session is in the file `/agents` lists; open it with `pi --session <file>`.
 
