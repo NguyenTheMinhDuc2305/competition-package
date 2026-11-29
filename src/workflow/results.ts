@@ -28,7 +28,7 @@ export const RESULT_SCHEMAS: Record<StepKind, string> = {
 	plan: `{"summary": string, "action": "run" | "research" | "wait" | "stop", "proposal"?: string (for run), "location"?: "ssh" | "kaggle" | "colab" (for run), "until"?: ISO date-time (for wait), "reason": string}`,
 	solve: `{"summary": string, "commit": string (git commit hash pushed to GitHub)}`,
 	train: `{"summary": string, "status": "launched" | "completed" | "failed" | "needs_user", "location": "ssh" | "kaggle" | "colab", "check"?: CHECK (required for launched), "checkEverySec"?: number, "deadline"?: ISO date-time, "message"?: string (for needs_user: what the user must do), "remoteResources"?: string[]}`,
-	collect: `{"summary": string, "status": "ok" | "failed", "localPath": string, "cv"?: number, "wandb"?: string, "usage"?: {"location": string, "gpuHours"?: number, "start"?: ISO, "end"?: ISO}, "cleanup": {"done": boolean, "remaining": string[]}}`,
+	collect: `{"summary": string, "status": "ok" | "failed" (collection outcome ONLY, not training outcome), "downloadVerified"?: boolean (true only after verifying local outputs/logs against this run's handoff; cleanup.done is not verification), "localPath": string, "cv"?: number, "wandb"?: string, "usage"?: {"location": string, "gpuHours"?: number, "start"?: ISO, "end"?: ISO}, "cleanup": {"done": boolean, "remaining": string[]}}`,
 	cleanup: `{"summary": string, "done": boolean, "remaining": string[]}`,
 	review: `{"summary": string, "verdict": "pass" | "fail", "issues"?: string[]}`,
 	submit: `{"summary": string, "status": "scored" | "submitted" | "limit_reached" | "skipped", "lb"?: number, "rank"?: number, "top1"?: number, "check"?: CHECK, "checkEverySec"?: number, "resetAt"?: ISO date-time (for limit_reached), "protected"?: string[]}`,
@@ -105,6 +105,8 @@ export function validateResult(kind: StepKind, v: R, input: R = {}): Validation 
 				summary,
 				[oneOf(v.status, ["ok", "failed"] as const), "status must be ok or failed"],
 				[isStr(v.localPath), "localPath is required"],
+				[v.downloadVerified === undefined || typeof v.downloadVerified === "boolean", "downloadVerified must be boolean"],
+				[v.status !== "ok" || v.downloadVerified !== false, "status ok contradicts downloadVerified false"],
 				[v.cv === undefined || isNum(v.cv), "cv must be a number"],
 				[!!cleanup && typeof cleanup.done === "boolean" && strList(cleanup.remaining), "cleanup must be {done: boolean, remaining: string[]}"],
 			]);

@@ -250,6 +250,9 @@ Waiting never costs model calls: a sleeping step has a checker (Kaggle kernel st
 
 ## Troubleshooting
 
+**Training failed but collection keeps asking for help:** collection `status` describes the download, not the training. After loading the latest extension, `/run done rN.collect` requeues collection so the trainer can verify existing local logs/partial outputs (without relaunching training). Report `status: "ok"` once verified; failed training then routes to a solver fix, followed by a new training attempt. For legacy contradictory results (`status: "failed"` plus cleanup done), the engine requires a fresh `downloadVerified: true` attestation and nonempty files inside that round's local run directory before accepting collection. Cleanup alone is never proof of a successful download. Older successful collection results remain compatible.
+
+
 | Symptom | Cause and fix |
 |---|---|
 | `cannot start: … not trusted` | `/trust`, then `/reload` |

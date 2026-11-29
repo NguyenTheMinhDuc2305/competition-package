@@ -23,6 +23,7 @@ import { appendProgress, type ProgressEntry, writeProgressDocs } from "./progres
 import { validateResult } from "./results.ts";
 import { clock, elapsed } from "./live.ts";
 import { buildTask } from "./tasks.ts";
+import { verifiedFailedCollection } from "./collection.ts";
 
 export interface AgentRun {
 	status: "done" | "failed" | "aborted";
@@ -425,8 +426,15 @@ export class Engine {
 			}
 			case "collect": {
 				if (r.status === "failed") {
-					this.#waitUser(step, `downloading the results failed (${r.summary as string}); nothing was cleaned up. Download them into .pi/competition/runs/r${step.round}/ yourself or fix the cause, then /run done ${step.key}`);
-					return;
+					if (verifiedFailedCollection(this.store.projectDir, step.round, i, r)) {
+						// Keep trainingFailed on the input, but normalize the collection's own outcome.
+						r.status = "ok";
+						this.#log(`competition: ${step.key}: verified local outputs accepted; training failed, collection succeeded`);
+					} else {
+						const cleaned = (r.cleanup as { done?: boolean } | undefined)?.done === true;
+						this.#waitUser(step, `collection not verified (${r.summary as string}); ${cleaned ? "the agent reports remote resources already cleaned up; do not relaunch training or assume they can be downloaded again" : "do not clean up remote resources until the download is verified"}. Verify the existing outputs in .pi/competition/runs/r${step.round}/, or recover missing files, then /run done ${step.key}. This reruns collection only: report status ok when outputs are verified, even if training failed`);
+						return;
+					}
 				}
 				this.#done(step);
 				this.#recordUsage(step, r);

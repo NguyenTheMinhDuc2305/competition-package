@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.7]
+
+- Fix failed-training collection loops: collection status is explicitly about downloading/verifying outputs, not the training outcome. A retried collection verifies existing local files and never launches training; stages that never ran need not produce artifacts.
+- Accept contradictory legacy failed-collection reports only with explicit downloadVerified attestation, completed cleanup, a known failed training and nonempty local files inside the current round's run directory. Reject missing, empty, escaped or symlinked output locations; cleanup alone is insufficient.
+- Recovery warnings no longer falsely claim that nothing was cleaned up. Successful recovery goes to a solver fix, not review/submission.
+- Regression tests cover the checker-failure → collection → user-done → fix path, artifact guards and validation. Existing successful collection contracts remain compatible.
+
 ## [0.3.2]
 
 - Each agent has its own model and thinking level: researcher `anthropic/claude-fable-5-2` (high), critic `openai-codex/gpt-6-astra` (high), planner and solver `anthropic/claude-opus-5-5` (high), reviewer `openai-codex/gpt-6-astra` (high), scout, trainer and submitter `anthropic/claude-sonnet-5-5` (medium). Before, every agent followed the main session's model and thinking. Change them in `.pi/agents/` or with `/agent-model`; run `/init --force` in repositories initialised earlier.

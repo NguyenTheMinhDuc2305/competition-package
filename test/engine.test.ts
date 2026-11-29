@@ -241,11 +241,52 @@ test("a failed download is never cleaned up: the user is asked", async () => {
 		await toTrain(h);
 		const c = h.engine.step("r1.collect")!;
 		assert.equal(c.status, "waiting_user");
-		assert.match(c.userAction!, /downloading the results failed .*nothing was cleaned up/);
+		assert.match(c.userAction!, /collection not verified .*do not clean up remote resources/);
 		assert.equal(h.engine.step("r1.cleanup"), undefined);
 	} finally {
 		h.cleanup();
 	}
+});
+
+test("failed training: cleaned-up legacy collection must be reverified; /run done collects locally then fixes without retraining", async () => {
+	let verified = false;
+	const h = harness({ ...happy,
+		collect: ({ task }) => {
+			assert.match(task, /status describes collection ONLY/);
+			assert.match(task, /Never launch training in a collect step/);
+			assert.match(task, /stages that never ran/);
+			return { summary: "G1 failed; outputs downloaded", status: "failed", localPath: ".pi/competition/runs/r1", ...(verified ? { downloadVerified: true } : {}), cleanup: { done: true, remaining: [] } };
+		},
+	}, async () => ({ code: 0, stdout: 'me/r1 has status "error"', stderr: "" }));
+	try {
+		await toTrain(h);
+		const dir = join(h.dir, ".pi", "competition", "runs", "r1", "outputs");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "run.log"), "G1 failed; no later stages ran");
+		h.advance(601_000);
+		await h.engine.runOne();
+		assert.equal(h.engine.step("r1.collect")!.status, "waiting_user");
+		assert.match(h.engine.step("r1.collect")!.userAction!, /already cleaned up/);
+		assert.equal(h.engine.step("r1.solve.2"), undefined, "cleanup and local files alone do not attest completeness");
+		verified = true;
+		h.engine.userDone("r1.collect");
+		await h.engine.runOne();
+		assert.equal(h.engine.step("r1.collect")!.status, "done");
+		assert.equal(h.engine.step("r1.collect")!.result!.status, "ok");
+		assert.match(String(h.engine.step("r1.solve.2")!.input.fix), /training failed: G1/);
+		assert.equal(h.tasks.filter((t) => t.key === "r1.train").length, 1, "collection recovery never relaunches training");
+		assert.equal(h.engine.step("r1.review"), undefined);
+	} finally { h.cleanup(); }
+});
+
+test("failed training with successful collection needs no compatibility fallback", async () => {
+	const h = harness({ ...happy, train: () => ({ summary: "gate failed", status: "failed", location: "ssh" }) });
+	try {
+		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
+		await runUntil(h, () => h.engine.step("r1.solve.2") !== undefined);
+		assert.equal(h.engine.step("r1.collect")!.status, "done");
+		assert.match(String(h.engine.step("r1.solve.2")!.input.fix), /training failed/);
+	} finally { h.cleanup(); }
 });
 
 test("a failed review sends the solver back (bounded), then the round is abandoned and counts as no improvement", async () => {
