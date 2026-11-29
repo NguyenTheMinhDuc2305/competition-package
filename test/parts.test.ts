@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type ExecRunner, parseCheck, parseCsv, runCheck } from "../src/engine/checkers.ts";
+import { type ExecRunner, parseCheck, parseCsv, runCheck, setSshRetryMs } from "../src/engine/checkers.ts";
 import { DEFAULT_CONFIG, loadConfig } from "../src/workflow/config.ts";
 import { lineChart, writeProgressDocs } from "../src/workflow/progress.ts";
 import { RESULT_SCHEMAS, validateResult } from "../src/workflow/results.ts";
@@ -31,6 +31,18 @@ test("checkers: Kaggle kernel status, Kaggle submissions by key, SSH marker file
 	assert.equal((await runCheck({ kind: "command", command: "x" }, fixed("log line\nfailed\n"))).state, "failed");
 	assert.equal((await runCheck({ kind: "command", command: "x" }, fixed("??"))).state, "unknown");
 	assert.equal((await runCheck({ kind: "time" }, fixed(""))).state, "complete");
+});
+
+test("SSH checks retry dropped connections within one check", async () => {
+	setSshRetryMs(1);
+	let calls = 0;
+	const flaky: ExecRunner = async () => (++calls < 3 ? { code: 255, stdout: "", stderr: "Connection closed by 1.2.3.4 port 22" } : { code: 0, stdout: "complete\n", stderr: "" });
+	assert.equal((await runCheck({ kind: "ssh-file", host: "h", done: "/d" }, flaky)).state, "complete");
+	assert.equal(calls, 3);
+	const down: ExecRunner = async () => ({ code: 255, stdout: "", stderr: "Connection closed by 1.2.3.4 port 22" });
+	const got = await runCheck({ kind: "ssh-file", host: "h", done: "/d" }, down);
+	assert.equal(got.state, "unknown");
+	assert.match(got.detail!, /Connection closed .*\(3 attempts\)/);
 });
 
 test("CSV parsing handles quotes, commas and CRLF", () => {

@@ -63,6 +63,7 @@ export const AGENT_OF: Record<StepKind, string> = {
 const OPEN: ReadonlySet<Step["status"]> = new Set(["pending", "running", "sleeping", "waiting_user"]);
 const RETRY_BASE_SEC = 60;
 const REPORT_CHECK_SEC = 300;
+const UNKNOWN_RECHECK_SEC = 120;
 
 export class Engine {
 	readonly store: RunStore;
@@ -636,7 +637,10 @@ export class Engine {
 			this.#waitUser(step, `still not finished at its deadline (${wait.deadline}): ${wait.reason}. Check it, then /run done ${step.key} or /run retry ${step.key}`);
 			return;
 		}
-		wait.nextCheckAt = this.#iso(wait.checkEverySec * 1000);
+		// After an inconclusive check, look again soon instead of after the whole interval.
+		// (2, 4, 8 … minutes, never longer than the normal interval), so a short outage costs little and a long one is not hammered.
+		const soon = UNKNOWN_RECHECK_SEC * 2 ** Math.max(0, (wait.checkErrors ?? 1) - 1);
+		wait.nextCheckAt = this.#iso(Math.min(wait.checkEverySec, outcome.state === "unknown" ? soon : wait.checkEverySec) * 1000);
 		const seen = outcome.state === "unknown" ? `could not check (${outcome.detail.slice(0, 100)})` : `still running${outcome.detail ? ` (${outcome.detail.replace(/\s+/g, " ").slice(0, 100)})` : ""}`;
 		this.#log(`competition: ⏳ ${step.key} (${step.agent}): ${wait.reason} — ${seen} at ${clock(this.#now().getTime())}; next check ${clock(wait.nextCheckAt)}`);
 	}

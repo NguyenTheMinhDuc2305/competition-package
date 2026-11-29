@@ -342,8 +342,10 @@ test("checker errors are retried, then the user is asked; the deadline stops the
 		await toTrain(h);
 		h.advance(601_000);
 		await h.engine.runOne();
-		assert.equal(h.engine.step("r1.train")!.status, "sleeping");
-		h.advance(601_000);
+		const train = h.engine.step("r1.train")!;
+		assert.equal(train.status, "sleeping");
+		assert.equal(Date.parse(train.wait!.nextCheckAt) - Date.parse(train.wait!.lastCheck!.at), 120_000, "an inconclusive check is retried after 2 minutes, not the full interval");
+		h.advance(121_000);
 		await h.engine.runOne();
 		assert.equal(h.engine.step("r1.train")!.status, "waiting_user");
 		assert.match(h.engine.step("r1.train")!.userAction!, /could not check .*403 Forbidden/);

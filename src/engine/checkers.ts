@@ -22,6 +22,14 @@ export const defaultExec: ExecRunner = (command, args, options = {}) =>
 		});
 	});
 
+export const SSH_ATTEMPTS = 3;
+let SSH_RETRY_MS = 5000;
+/** Tests: no real waiting between attempts. */
+export function setSshRetryMs(ms: number) {
+	SSH_RETRY_MS = ms;
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 const lastLine = (text: string) => text.trim().split(/\r?\n/).pop()?.trim().toLowerCase() ?? "";
 const shQuote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
@@ -85,8 +93,14 @@ export async function runCheck(check: CheckSpec, exec: ExecRunner): Promise<Chec
 			}
 			case "ssh-file": {
 				const remote = `if test -e ${shQuote(check.done)}; then echo complete; elif ${check.failed ? `test -e ${shQuote(check.failed)}` : "false"}; then echo failed; else echo running; fi`;
-				const r = await exec("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=20", check.host, remote]);
-				if (r.code !== 0) return { state: "unknown", detail: (r.stderr || r.stdout).trim().slice(0, 300) || `exit ${r.code}` };
+				// Servers drop new connections now and then (sshd MaxStartups, flaky links): try a few times.
+				let r = { code: 1, stdout: "", stderr: "" };
+				for (let attempt = 0; attempt < SSH_ATTEMPTS; attempt++) {
+					if (attempt > 0) await sleep(SSH_RETRY_MS * attempt);
+					r = await exec("ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=10", check.host, remote]);
+					if (r.code === 0) break;
+				}
+				if (r.code !== 0) return { state: "unknown", detail: `${(r.stderr || r.stdout).trim().slice(0, 300) || `exit ${r.code}`} (${SSH_ATTEMPTS} attempts)` };
 				const s = lastLine(r.stdout);
 				return s === "complete" ? { state: "complete" } : s === "failed" ? { state: "failed" } : { state: "running" };
 			}

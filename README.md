@@ -64,7 +64,7 @@ pi install git:github.com/NguyenTheMinhDuc2305/competition-package
 pi update --extensions
 
 # Optional: pin released versions (e.g. to keep one version during a competition)
-pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.4
+pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.5
 
 # Check
 pi list
@@ -260,6 +260,7 @@ Waiting never costs model calls: a sleeping step has a checker (Kaggle kernel st
 | Agents say they have no browser | `pi mcp list` must show `browsermcp`; Chrome open and the extension allowed |
 | Agents fail to reach MinIO / GitHub / W&B | The credentials are not in Pi's environment: set them, then start Pi from that window |
 | Commands behave strangely in Git Bash (`pi -p "/step"`) | Git Bash rewrites arguments starting with `/`. Use PowerShell, or type `//step` |
+| `could not check (Connection closed by … port …)` on an SSH training | The server dropped the connection. Each check already tries 3 times and the next check comes after 2, 4, 8 … minutes; after `maxCheckErrors` failed checks it asks you. If it is constant, check `ssh <host> echo ok` from PowerShell and the server's sshd limits |
 | Autoloop restarted by itself when you opened Pi | That is intended; `/autoloop off` to stop it |
 
 ## Limits
