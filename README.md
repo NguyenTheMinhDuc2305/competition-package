@@ -5,53 +5,125 @@ A durable multi-agent competition workflow for [Pi](https://pi.dev). Eight agent
 ```text
 round 0   scout ─► researcher ⇄ critic (debate) ─► planner
 round N   planner ─► solver ─► trainer ⏳ ─► collect ─► [cleanup] ─► reviewer ─► submitter ─► [score ⏳] ─► planner
-schedule  scout checks discussions every few hours, and posts questions other agents ask for
+schedule  scout checks discussions every few hours, and posts the questions other agents ask for
 ```
 
 The design, and the reasons behind each choice, are in [DESIGN.md](DESIGN.md).
 
-## Install
+## The three packages
 
-The workflow needs the two other packages (Pi warns at startup when one is missing):
+| Package (repository) | What it does | Needed here |
+|---|---|---|
+| custom-multi-account-package (`multi-account-package`) | Several logins per provider, account pools, automatic switch to the next account | yes |
+| custom-pi-subagent-package (`pi-subagent-package`) | Runs the agents: persistent sessions, models, accounts, MCP servers | yes, **0.4.0+** |
+| **custom-competition-package** (`competition-package`) — this one | `/init`, the eight agents, the durable workflow | — |
 
-```bash
-pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package@v0.3.1
-pi install git:github.com/NguyenTheMinhDuc2305/pi-subagent-package@v0.4.0
+## Requirements
+
+Check these once per machine before the first competition:
+
+| What | Why | How to check |
+|---|---|---|
+| Pi **1.6 or 1.7** (tested 1.6.0, 1.7.0), Node ≥ 22.19 | runs everything | `pi --version` |
+| The two other packages | agents and accounts | `pi list`; Pi warns at startup if one is missing |
+| An MCP server named **`browsermcp`** + the Browser MCP Chrome extension | scout, researcher, critic and submitter browse | `pi mcp list` shows `browsermcp` |
+| `git` and a **private GitHub repository** for the competition | the solver pushes code; training clones it | `git remote -v` |
+| **Kaggle CLI** with `~/.kaggle/kaggle.json` | training on Kaggle, submission scores | `kaggle competitions list` |
+| `ssh` to your GPU server with a key (no password prompt) | training on SSH | `ssh <host> echo ok` |
+| A MinIO client and a bucket | data storage | e.g. `mc ls <alias>/<bucket>` |
+| Python with `wandb` on the training machines | training logs | — |
+| Credentials as **environment variables** of the Pi process | packaged for each training run; never written to the project | see below |
+
+Credentials (PowerShell). Set them **before starting Pi**, in the same window, or store them once as user variables:
+
+```powershell
+# this window only
+$env:MINIO_ENDPOINT = "https://minio.example.com:9000"
+$env:MINIO_ACCESS_KEY = "..."
+$env:MINIO_SECRET_KEY = "..."
+$env:GITHUB_TOKEN = "..."        # fine-grained, read access to the competition repository is enough for training
+$env:WANDB_API_KEY = "..."
+
+# or permanently for your Windows user (new windows see them)
+setx MINIO_ENDPOINT "https://minio.example.com:9000"
+```
+
+To add BrowserMCP: install the [Browser MCP extension](https://chromewebstore.google.com/detail/bjfgambnhccakkhmkepdoekmckoijdlc) in Chrome, then `pi mcp add browsermcp -- npx -y @browsermcp/mcp@latest`. The first time an agent browses, the extension asks you to **Allow** (check the code matches).
+
+## Install, update, uninstall
+
+Quit Pi first, then in PowerShell:
+
+```powershell
+# Install the three packages (they follow main: updates bring the latest version)
+pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package
+pi install git:github.com/NguyenTheMinhDuc2305/pi-subagent-package
+pi install git:github.com/NguyenTheMinhDuc2305/competition-package
+
+# Update everything that follows main
+pi update --extensions
+
+# Optional: pin released versions (e.g. to keep one version during a competition)
 pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.1
+
+# Check
+pi list
+
+# Uninstall (your project's files, docs and workflow state are kept)
+pi remove git:github.com/NguyenTheMinhDuc2305/competition-package
 ```
 
-- **custom-pi-subagent-package 0.4.0 or newer** is required: the workflow runs agents through its `subagents:run` channel.
-- Agents that browse (scout, researcher, critic, submitter) use an MCP server named **`browsermcp`**: `pi mcp add browsermcp -- npx -y @browsermcp/mcp@latest`, then allow it in the Chrome extension.
-- The agents use, through their shell: `git`, the **Kaggle CLI** (`kaggle`, with `~/.kaggle/kaggle.json`), `ssh` to your GPU server, a MinIO client, and Python with `wandb`. Credentials for MinIO, GitHub and W&B come from **environment variables** of the Pi process (e.g. `MINIO_ENDPOINT`, `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `GITHUB_TOKEN`, `WANDB_API_KEY`); they are never written to the project.
+Start Pi again afterwards. Pi treats a tagged and an untagged install of one repository as the same package (installing one replaces the other).
 
-Requires Pi 1.6 and Node ≥ 22.19.
+## Start a new competition (empty repository)
 
-## Quick start
+1. **Create the repository** (once):
+   ```powershell
+   mkdir C:\Competitions\Kaggle\my-comp
+   cd C:\Competitions\Kaggle\my-comp
+   git init
+   git remote add origin https://github.com/<you>/my-comp.git    # a PRIVATE repository you created on GitHub
+   ```
+2. **Set the credentials** in this PowerShell window (see Requirements), then start Pi here: `pi`.
+3. **Copy the kit into the repository**: `/init`. It creates `.pi/agents/` (the eight agents), `.pi/prompts/`, `.pi/competition/resources.md` and the proposal template, and adds `docs/` and `.pi/competition/` to `.gitignore` (they stay on your machine).
+4. **Trust the project** so Pi loads its agents: `/trust`, then `/reload`. Check with `/agents`: the eight agents are listed as `(project)`.
+5. **Describe your resources** in `.pi/competition/resources.md`, in your own words: when the SSH server may be used, the Kaggle GPU quota, when Colab is acceptable, how much local disk the results may use. The planner reads it every round.
+6. **Start the workflow** with the competition's URL (Kaggle and Zindi are recognised from the URL):
+   ```text
+   /run start https://www.kaggle.com/competitions/<slug>
+   ```
+   This also writes `.pi/competition/workflow.json` with default numbers (see Settings).
+7. **Run the first steps one by one** and watch them (see Watching it work):
+   ```text
+   /step          the scout reads the competition, downloads and processes the data, writes docs/Overview.md and docs/Data.md
+   /run status
+   /step          the researcher starts the debate …
+   ```
+8. **Let it run** once you trust what the agents do: `/autoloop on`. It stops by itself when it must wait (training, scores, quotas) or needs you (Colab, an unresolved failure). Read progress in `docs/` and with `/run status`.
 
-From the competition's repository:
+## Add the workflow to a competition already in progress
 
-```text
-/init                                                     copy agents, prompts and workflow files; .gitignore
-/trust  then  /reload                                     Pi loads a project's agents only when trusted
-(edit .pi/competition/resources.md: your SSH/Kaggle/Colab limits, in words)
-/run start https://www.kaggle.com/competitions/<slug>     start (platform and slug come from the URL)
-/autoloop on                                              let it run; it stops when it must wait or needs you
-/run status                                               where it is
-```
+1. In the repository, start Pi and run `/init`. If it finds earlier work (code, notebooks, weights, submission files, notes like `COMPETITION.md`/`PLAN.md`, `wandb/`), it says so and lists it in `.pi/competition/adopt-inventory.json`. It changes none of your files.
+2. `/trust`, `/reload`, fill `resources.md` (as above).
+3. `/run start <competition url>`. With earlier work found, the workflow **adopts** it: it first collects facts with code (git history; Kaggle submission history), then the scout writes `docs/Overview.md`, `docs/Data.md`, `docs/Progress.md` from what exists, the researcher rebuilds `docs/PROPOSAL/` from past experiments (marking sources, writing "not found" instead of guessing), the critic checks them, and the planner continues at the next round. Use `--fresh` to ignore the earlier work, `--adopt` to force adoption.
+4. Continue with `/step` or `/autoloop on`.
 
-## Commands
+## Day to day
 
-| Command | Effect |
+| You want to | Do |
 |---|---|
-| `/init [--force] [--dry-run]` | Copy agents (`.pi/agents/`), prompts (`.pi/prompts/`), `resources.md` and the proposal template (`.pi/competition/`); add `docs/` and `.pi/competition/` to `.gitignore`; detect earlier work. Never overwrites your edits without `--force` (which keeps a `.bak`) |
-| `/run start <url\|name> [--name N] [--platform kaggle\|zindi\|other] [--adopt\|--fresh]` | Start the workflow. With earlier work in the repository it **adopts** it (see below) unless `--fresh` |
-| `/run status` | Competition, round, best score; what runs, what sleeps (and the next check), what needs you; resources not cleaned up; protected resources; recent steps |
-| `/step` | Run exactly one step now |
-| `/autoloop [on\|off]` | Run steps by itself until something must wait or needs you. It stays on: Pi continues it when it starts again |
-| `/run done <step>` | You did what a waiting step asked (ran the Colab notebook, cleaned up by hand, checked a job) |
-| `/run retry <step>` | Run a step's agent again (its earlier result is set aside) |
-| `/run stop [--now]` | Stop; `--now` also stops the agent working now (its step runs again later) |
-| `/run resume` | Continue a stopped workflow (Pi's own `/resume` is for sessions) |
+| See where it is | `/run status` (also: the status bar at the bottom, and the live panel while an agent works) |
+| Run one step | `/step` |
+| Let it run by itself | `/autoloop on` (stays on: Pi continues it when you start Pi again) |
+| Pause after the current step | `/autoloop off` or `/run stop` |
+| Stop the agent working right now | `/run stop --now` (its step runs again later, told it was interrupted) |
+| Continue after stopping | `/run resume` (Pi's own `/resume` is for chat sessions) |
+| Train on Colab when asked | Open the notebook the trainer prepared (path in the message), fill the placeholders (`MINIO_*`, `GITHUB_TOKEN`, `WANDB_API_KEY`), run it, put the results zip where the instructions say, then `/run done <step>` |
+| Continue after fixing a problem it asked you about | `/run done <step>` (e.g. after a manual cleanup or download) |
+| Run a step's agent again | `/run retry <step>` |
+| Change how an agent works | Edit its file in `.pi/agents/` (e.g. `planner.md`); it applies from its next step |
+| Change an agent's model | `/agent-model <agent> [provider/model[:thinking]]` |
+| Close Pi | Just close it. Nothing runs while Pi is closed; when you start it again in this folder, overdue checks run at once and, with autoloop on, the workflow continues |
 
 ## Watching it work
 
@@ -72,73 +144,142 @@ competition: ✓ r0.scout (scout) done after 12m03s: Overview.md and Data.md wri
 competition: ⏳ r1.train (trainer) after 2m10s: training on kaggle; next check 14:15
 ```
 
-The status bar shows the current step at all times; `/run status` shows everything. Each agent's full session is in the file `/agents` lists (open it with `pi --session <file>`).
+Each agent's full session is in the file `/agents` lists; open it with `pi --session <file>`.
+
+## Commands
+
+| Command | Effect |
+|---|---|
+| `/init [--force] [--dry-run]` | Copy agents, prompts, `resources.md`, proposal template; `.gitignore`; detect earlier work. Never overwrites your edits without `--force` (which keeps a `.bak`) |
+| `/run start <url\|name> [--name N] [--platform kaggle\|zindi\|other] [--adopt\|--fresh]` | Start the workflow in this repository |
+| `/run status` | Competition, round, best score; running / sleeping (next check) / waiting-for-you steps; resources not cleaned up; protected resources; recent steps |
+| `/step` | Run exactly one step now |
+| `/autoloop [on\|off]` | Run steps by itself until something must wait or needs you |
+| `/run done <step>` | You did what a waiting step asked |
+| `/run retry <step>` | Run a step's agent again (its earlier result is set aside) |
+| `/run stop [--now]` | Stop (`--now` also stops the agent working now) |
+| `/run resume` | Continue a stopped workflow (turns autoloop on) |
+
+The prompts `/brief`, `/plan`, `/solve`, `/test`, `/review`, `/research`, `/submit` (also copied by `/init`) are for working by hand, outside the workflow.
+
+## The agents
+
+Every agent's instructions state the goal (**rank 1**). Agents never read each other's conversations; they share knowledge through files.
+
+| Agent | Role | Browser |
+|---|---|---|
+| scout | Competition page, rules, timeline; downloads and processes the data to MinIO; `Overview.md`, `Data.md`; discussions on schedule; posts the questions other agents ask for | yes |
+| researcher | Proposals likely to close the gap to rank 1; defends or revises them in the debate | yes |
+| critic | Challenges proposals before anything runs (rules, leakage, duplicates, feasibility, expected gain); verdict per proposal | yes |
+| planner | Picks the next proposal and where to train, rejects weak ones, asks for research, or waits | |
+| solver | Implements the experiment (W&B logging), pushes to GitHub | |
+| trainer | Launches training on SSH/Kaggle, prepares Colab notebooks, downloads and verifies results, cleans up | |
+| reviewer | Checks results: validation, leakage, overfitting, rules; writes insights | |
+| submitter | Submits within the daily limit; reports score, rank and the gap to rank 1 | yes |
+
+## Files
+
+```text
+<repo>/
+├── docs/                          shared memory, NOT committed (read it to follow the competition)
+│   ├── Overview.md                competition: problem, metric, timeline, prizes, rules, limits
+│   ├── Data.md                    the data, with charts
+│   ├── Progress.md                rank and score over time (charts generated by the workflow; do not edit)
+│   ├── PROPOSAL/proposalNN.md     each direction: hypothesis, debate verdict, status, results, W&B link, insights
+│   └── assets/                    charts
+└── .pi/
+    ├── agents/                    the eight agents (edit them per competition; commit them if you like)
+    ├── prompts/                   optional prompts for working by hand
+    └── competition/               the workflow, NOT committed
+        ├── resources.md           your resources and limits, in words (you edit)
+        ├── workflow.json          numbers the engine uses (you may edit)
+        ├── state.json, journal.jsonl, lock.json   durable state (do not edit while Pi runs the workflow)
+        ├── handoff/               what each step hands to the next
+        ├── debate/                researcher ⇄ critic debates
+        ├── requests/              questions to post (any agent writes, the scout posts)
+        ├── discussions.json       threads seen, our questions, replies
+        ├── results/               each step's JSON result
+        ├── runs/rN/               training results downloaded to this machine
+        ├── usage.json             training resources used so far
+        └── progress.json          recorded scores
+```
 
 ## How it works
 
-### Agents and shared memory
+### Steps, results and resuming
 
-Every agent keeps its **own persistent session** (it remembers its earlier rounds), its own model and account (custom-multi-account-package pools; no load balancing), and only the MCP servers its file lists. Agents **never read each other's conversations**; they share knowledge through files:
-
-| Where | What | Who |
-|---|---|---|
-| `docs/` (not committed) | `Overview.md`, `Data.md` (with charts), `PROPOSAL/proposalNN.md` (hypothesis, debate verdict, status, results, W&B link, insights), `Progress.md` (rank and score charts) | everyone, and you |
-| `.pi/competition/handoff/` | What one step hands to the next (plan for the solver, run details for the trainer, …) | the next agent |
-| `.pi/competition/debate/` | researcher ⇄ critic debates, append-only | both, the planner |
-| `.pi/competition/requests/` | Questions any agent wants posted on the discussion board; the scout posts them | scout |
-
-Each step's task tells the agent what to read, what to do, and the **JSON result file** to write last. The workflow records a step as done only when that file is valid; otherwise it retries (with the problem shown to the agent), then asks you.
+Each step is one agent with one task: what to read, what to do, and a **JSON result file** to write last. The workflow records the step as done only when that result is valid; otherwise it retries (showing the agent the problem), then asks you. Every transition is written to `state.json` and `journal.jsonl` first. A step that was running when Pi closed or crashed runs again (told it was interrupted) unless its valid result was already written. One Pi window drives a workflow at a time; others can read `/run status`.
 
 ### Rounds
 
-- **Round 0** — the scout reads the competition page and rules, downloads and processes the data (to MinIO), and writes `Overview.md`, `Data.md`. The researcher proposes directions; the critic objects (rules, leakage, duplicates, feasibility, expected gain); after the debate turns (default 2) each proposal is accepted, revised, rejected or disputed. No plan approval.
-- **Each round** — the planner picks one proposal and where to train (from `resources.md` and the recorded usage), or rejects weak proposals, asks for new research, or waits (e.g. "SSH only at night"). The solver implements it (W&B logging) and pushes to GitHub. The trainer launches training; the reviewer checks the downloaded results; the submitter submits by itself within the daily limit and reports score, rank and the gap to rank 1.
-- **Training** — **SSH** and **Kaggle** (Kaggle API) are launched automatically with temporary credentials (a private dataset on Kaggle, a temporary file on SSH); results are **downloaded and verified locally before anything is deleted**, then code, data and credentials are removed. **Colab** is yours: the trainer prepares a notebook with placeholders and the workflow waits for `/run done`. Cleanup is a step of its own: when it cannot finish, the workflow stops and tells you what is left.
-- **Code competitions** — the submission notebook runs offline from a private weights dataset; both are **protected** and never cleaned up.
-- **Failures** — a failed training or review sends the solver back (2 more attempts by default), then the round is abandoned. N rounds without a better score (default 3) force new research; N more stop the workflow and ask you. Reaching rank 1 stops it (configurable). The final deadline stops it.
+- **Round 0**: the scout documents the competition and prepares the data; the researcher proposes; the critic objects; after the debate turns (default 2) each proposal is accepted, revised, rejected or disputed. There is no plan approval.
+- **Each round**: the planner picks one proposal and the training location (from `resources.md` and `usage.json`), or rejects proposals, asks for new research, or waits (e.g. "SSH only at night"). The solver implements it; the trainer launches training; the reviewer checks the downloaded results; the submitter submits by itself.
+- **Failures**: a failed training or review sends the solver back (2 more attempts by default), then the round is abandoned. N rounds without a better leaderboard score (default 3) force new research; N more stop the workflow and ask you. Reaching rank 1 stops it (configurable). The final deadline stops it.
 
-### Waiting and resuming
+### Training
 
-Waiting costs no model calls: a sleeping step has a **checker** (Kaggle kernel status, Kaggle submission score, SSH marker files, a command, or a time) run on a **timer inside Pi**. When a job finishes, the next agent is woken. While your own turn is running, agents are not started; the timer looks again shortly.
+- **SSH** and **Kaggle** (Kaggle API): launched automatically with temporary credentials (a private dataset on Kaggle; a temporary file in a temporary run folder on SSH). The workflow checks the job on a timer, with plain commands and no model calls. When the job ends, the trainer **downloads and verifies the results locally before deleting anything**, then deletes code, data and credentials remotely. If cleanup cannot finish, the workflow stops and tells you what is left.
+- **Colab**: yours. The trainer prepares a notebook with placeholders and the workflow waits for `/run done`.
+- **Data** lives on MinIO; reused weights are uploaded there as data. Results come to `.pi/competition/runs/` on this machine. Code lives on GitHub. Training logs go to W&B.
 
-**Nothing runs while Pi is closed.** When Pi starts again, overdue checks run at once and, with autoloop on, the workflow continues. A step that was running when Pi closed runs again (told it was interrupted), unless its valid result had already been written. One Pi window drives a workflow at a time (lock with heartbeat); others can read `/run status`.
+### Submission
 
-### Adopting a running competition
+The submitter submits by itself within the daily limit. Each submission has an idempotency key; after a crash the platform is checked before submitting again. When the limit is reached, the step sleeps until it resets. For **code competitions**, the submission notebook runs offline from a private weights dataset; both are **protected** and never cleaned up. Scores and ranks go to `docs/Progress.md` with charts.
 
-When the repository already holds work (code, notebooks, weights, submissions, notes, `wandb/`), `/init` lists it with plain code in `.pi/competition/adopt-inventory.json`. `/run start` then collects facts with code (git history, Kaggle submission history) and the agents fill `docs/` and rebuild the proposals from them — marking sources, writing "not found" instead of guessing, never changing your files.
+### Waiting
 
-### Settings
+Waiting never costs model calls: a sleeping step has a checker (Kaggle kernel status, Kaggle submission score, SSH marker files, a command, or a time) run on a timer **inside Pi**. While your own chat turn runs, agents are not started; the timer looks again shortly.
 
-- `.pi/competition/resources.md` — your training resources and limits **in words** (SSH hours, Kaggle quota, Colab, storage retention); the planner reads it every round.
-- `.pi/competition/workflow.json` — numbers the engine needs: `debateTurns` (2), `discussionCheckHours` (6), `noImprovementRounds` (3), `maxStepRetries` (2), `maxFixAttempts` (2), `stopAtRank1` (true), `finalPhaseHours` (48), `defaultCheckEverySec` (900), `maxCheckErrors` (6).
+## Settings
+
+- **`.pi/competition/resources.md`**: your training resources and limits, in words. The planner reads it every round.
+- **`.pi/competition/workflow.json`**: `debateTurns` (2), `discussionCheckHours` (6), `noImprovementRounds` (3), `maxStepRetries` (2), `maxFixAttempts` (2), `stopAtRank1` (true), `finalPhaseHours` (48), `defaultCheckEverySec` (900), `maxCheckErrors` (6). Invalid values are ignored (defaults used).
+- **Agent files** in `.pi/agents/`: instructions, tools, browser access per agent.
+- **Models and accounts**: `/agent-model`, and the pools of custom-multi-account-package (`/pool`).
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `cannot start: … not trusted` | `/trust`, then `/reload` |
+| `cannot start: the competition agents are missing` | Run `/init` in this repository |
+| Pi warns `needs custom-pi-subagent-package …` | Install or update it (`pi update --extensions`); 0.4.0+ is required |
+| `another Pi window (pid N) is running this workflow` | Use that window, or close it; a lock left by a closed Pi is taken over automatically |
+| A step shows `↻ … was interrupted` | Pi was closed during it; `/step` or `/run resume` runs it again |
+| A step waits `⏸ … needs you` | Do what it says, then `/run done <step>` (or `/run retry <step>`) |
+| Agents say they have no browser | `pi mcp list` must show `browsermcp`; Chrome open and the extension allowed |
+| Agents fail to reach MinIO / GitHub / W&B | The credentials are not in Pi's environment: set them, then start Pi from that window |
+| Commands behave strangely in Git Bash (`pi -p "/step"`) | Git Bash rewrites arguments starting with `/`. Use PowerShell, or type `//step` |
+| Autoloop restarted by itself when you opened Pi | That is intended; `/autoloop off` to stop it |
 
 ## Limits
 
-- Nothing runs while Pi is closed (no OS scheduler or background runner yet).
-- Durability is per step: a step interrupted mid-way runs again; agents are told to check what they already did, but external effects of a half-finished step are their responsibility (submissions carry an idempotency key and are checked on the platform first).
+- Nothing runs while Pi is closed (no OS scheduler or background runner yet); reopening catches up.
+- Durability is per step: a step interrupted mid-way runs again. Agents are told to check what they already did; submissions carry an idempotency key and are checked on the platform first.
 - One agent works at a time (discussion checks run between steps).
-- Resource limits in `resources.md` are guidance for the planner, not enforced by code; the recorded usage helps it reason.
+- Resource limits in `resources.md` are guidance for the planner, not enforced by code. **Local storage is not cleaned automatically**: old weights stay in `.pi/competition/runs/` until you delete them.
 - Browser tab isolation between agents is instruction-based.
-- The agents' external actions (Kaggle API, SSH, MinIO, W&B, submissions) are done by the agents through their tools and are only as reliable as those tools and credentials. The automated tests use fake agents and fake commands; one real step (the planner) was verified through the real subagent package and model.
+- The agents' external actions (Kaggle API, SSH, MinIO, W&B, submissions) are done through their tools and are as reliable as those tools and credentials. The automated tests use fake agents and commands; one real step (the planner) was verified through the real subagent package and model.
 
 ## Develop
 
 ```bash
 npm install
 npm run check      # tsc --noEmit
-npm test           # unit tests: /init, adopt detection, engine (whole rounds, crashes, retries, Colab,
-                   # cleanup, fixes, stop conditions, quotas, discussions, checkers, lock), checkers, charts
-npm run e2e        # real pi processes in a throwaway project: /init, and the workflow end to end with
-                   # fake agents (start, /step, /autoloop, Colab /run done, Progress.md, stop)
+npm test           # unit tests: /init, adopt detection, engine (rounds, crashes, retries, Colab, cleanup,
+                   # fixes, stop conditions, quotas, discussions, lock), checkers, results, charts, live panel
+npm run e2e        # real pi processes: /init, the workflow end to end with fake agents,
+                   # and the live panel in RPC mode (tested on Pi 1.6.0 and 1.7.0)
 ```
 
 ```
 extensions/index.ts      Pi glue: /init, required-package warning
-extensions/workflow.ts   Pi glue: /run, /step, /autoloop, timer, lock heartbeat, status bar, subagents:run
+extensions/workflow.ts   Pi glue: /run, /step, /autoloop, timer, lock heartbeat, status bar, live panel, subagents:run
 src/engine/              state, journal, lock, step types, checkers            (no Pi imports)
 src/workflow/engine.ts   the workflow: steps, transitions, retries, waiting, stop conditions
 src/workflow/tasks.ts    the task each agent receives
 src/workflow/results.ts  the JSON result contract per step
+src/workflow/live.ts     the live progress panel
 src/workflow/progress.ts docs/Progress.md and its SVG charts
 src/workflow/config.ts   workflow.json
 src/init.ts, adopt.ts    /init, earlier-work detection
