@@ -324,18 +324,26 @@ export function registerWorkflow(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("step", {
-		description: "Competition workflow: run exactly one step now",
+		description: "Competition workflow: run exactly one step now (also after /run stop)",
 		handler: async (_args, ctx) => {
 			const e = getEngine(ctx);
 			const notReady = readiness(ctx);
 			if (notReady) return say(ctx, `${PREFIX}: ${notReady}`, "warning");
+			if (driving) return say(ctx, `${PREFIX}: a step is already running (${e.busy?.key ?? "…"}); /run status, or /run stop --now`, "warning");
 			try {
-				say(ctx, `${PREFIX}: ${await drive("one")}`);
+				const why = e.prepareStep();
+				if (why) return say(ctx, `${PREFIX}: ${why}`, "warning");
 			} catch (error) {
-				say(ctx, `${PREFIX}: ${errorText(error)}`, "error");
+				return say(ctx, `${PREFIX}: ${errorText(error)}`, "error");
 			}
+			const run = drive("one").then(
+				(text) => say(ctx, `${PREFIX}: ${text}`),
+				(error) => say(ctx, `${PREFIX}: ${errorText(error)}`, "error"),
+			);
+			// With a UI the step runs in the background, so /run stop --now and other commands work meanwhile.
+			if (ctx.hasUI) say(ctx, `${PREFIX}: running the next step in the background (live panel above the editor) — /run stop --now stops it`);
+			else await run;
 			refreshStatus();
-			void e;
 		},
 	});
 

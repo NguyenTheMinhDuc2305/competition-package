@@ -693,14 +693,34 @@ export class Engine {
 		if (!s) throw new Error("no workflow in this repository: /run start <competition url>");
 		this.lock();
 		s.autoloop = on;
-		if (on && s.status === "stopped") {
-			s.status = "active";
-			delete s.stopReason;
-			s.noImprovement = 0;
-			s.researchedInStreak = false;
-			if (!s.steps.some((x) => OPEN.has(x.status))) this.#add("plan", Math.max(s.round, 1), {});
-		}
+		if (on && s.status === "stopped") this.#reactivate();
 		this.store.save(s, on ? "autoloop-on" : "autoloop-off");
+	}
+
+	/**
+	 * Before /step: a workflow the user stopped becomes active again (autoloop stays as it is), so
+	 * one step can run. Returns why nothing can run when the workflow is finished.
+	 */
+	prepareStep(): string | undefined {
+		const s = this.reload();
+		if (!s) return "no workflow in this repository: /run start <competition url>";
+		if (s.status === "done") return `the workflow is finished (${s.stopReason ?? "done"}); start a new one with /run start`;
+		if (s.status === "stopped") {
+			this.lock();
+			this.#reactivate();
+			this.store.save(s, "step-reactivate");
+		}
+		return undefined;
+	}
+
+	/** A stopped workflow continues: active again, with a fresh no-improvement budget and a plan if nothing is open. */
+	#reactivate() {
+		const s = this.state!;
+		s.status = "active";
+		delete s.stopReason;
+		s.noImprovement = 0;
+		s.researchedInStreak = false;
+		if (!s.steps.some((x) => OPEN.has(x.status))) this.#add("plan", Math.max(s.round, 1), {});
 	}
 
 	stop(reason = "stopped by the user") {

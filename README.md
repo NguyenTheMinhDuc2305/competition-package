@@ -64,7 +64,7 @@ pi install git:github.com/NguyenTheMinhDuc2305/competition-package
 pi update --extensions
 
 # Optional: pin released versions (e.g. to keep one version during a competition)
-pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.2
+pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.3
 
 # Check
 pi list
@@ -113,10 +113,10 @@ Start Pi again afterwards. Pi treats a tagged and an untagged install of one rep
 | You want to | Do |
 |---|---|
 | See where it is | `/run status` (also: the status bar at the bottom, and the live panel while an agent works) |
-| Run one step | `/step` |
+| Run one step | `/step` (also after `/run stop`; with the TUI it runs in the background, so you can keep typing) |
 | Let it run by itself | `/autoloop on` (stays on: Pi continues it when you start Pi again) |
 | Pause after the current step | `/autoloop off` or `/run stop` |
-| Stop the agent working right now | `/run stop --now` (its step runs again later, told it was interrupted) |
+| Stop the agent working right now | `/run stop --now` (works while a step runs; its step runs again later, told it was interrupted) |
 | Continue after stopping | `/run resume` (Pi's own `/resume` is for chat sessions) |
 | Train on Colab when asked | Open the notebook the trainer prepared (path in the message), fill the placeholders (`MINIO_*`, `GITHUB_TOKEN`, `WANDB_API_KEY`), run it, put the results zip where the instructions say, then `/run done <step>` |
 | Continue after fixing a problem it asked you about | `/run done <step>` (e.g. after a manual cleanup or download) |
@@ -153,7 +153,7 @@ Each agent's full session is in the file `/agents` lists; open it with `pi --ses
 | `/init [--force] [--dry-run]` | Copy agents, prompts, `resources.md`, proposal template; `.gitignore`; detect earlier work. Never overwrites your edits without `--force` (which keeps a `.bak`) |
 | `/run start <url\|name> [--name N] [--platform kaggle\|zindi\|other] [--adopt\|--fresh]` | Start the workflow in this repository |
 | `/run status` | Competition, round, best score; running / sleeping (next check) / waiting-for-you steps; resources not cleaned up; protected resources; recent steps |
-| `/step` | Run exactly one step now |
+| `/step` | Run exactly one step now, also when the workflow was stopped (autoloop stays off). Runs in the background with the TUI |
 | `/autoloop [on\|off]` | Run steps by itself until something must wait or needs you |
 | `/run done <step>` | You did what a waiting step asked |
 | `/run retry <step>` | Run a step's agent again (its earlier result is set aside) |

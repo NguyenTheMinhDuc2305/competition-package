@@ -96,6 +96,12 @@ export default function (pi) {
 		view.usage = { turns: 2, input: 30000, output: 2100, cacheRead: 25000, cost: 0.12 };
 		req.onProgress?.(structuredClone(view));
 		await tick();
+		// FAKE_SLOW_MS: work that long, stopping at once when the workflow aborts (like a real agent).
+		const slow = Number(process.env.FAKE_SLOW_MS ?? 0);
+		for (let waited = 0; waited < slow; waited += 100) {
+			if (req.signal?.aborted) return req.reply({ status: "aborted", output: "", error: "aborted", agent: req.agent });
+			await new Promise((r) => setTimeout(r, 100));
+		}
 		const path = join(process.cwd(), m[1]);
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, JSON.stringify(answer(m[2])));
@@ -133,10 +139,10 @@ function pi(...args) {
 }
 
 /** Pi in RPC mode: send prompts (commands), collect UI events until `done(events)` or a timeout. */
-function rpc(prompts, done, timeoutMs = 120_000) {
+function rpc(prompts, done, timeoutMs = 120_000, extraEnv = {}) {
 	const command = ["pi", "-e", PKG, "-e", FAKE_AGENTS, "--no-session", "--approve", "--mode", "rpc"].map(quote).join(" ");
 	return new Promise((ok) => {
-		const child = spawn(command, { shell: true, cwd: project, stdio: ["pipe", "pipe", "pipe"], env });
+		const child = spawn(command, { shell: true, cwd: project, stdio: ["pipe", "pipe", "pipe"], env: { ...env, ...extraEnv } });
 		const events = [];
 		let buffer = "";
 		let finished = false;
@@ -352,6 +358,29 @@ try {
 			if (!ok) failures++;
 		}
 		if (checks.some(([, ok]) => !ok)) console.log(JSON.stringify(collect.at(-1) ?? widgets.slice(0, 3), null, 1).slice(0, 2000));
+		console.log();
+	}
+
+	console.log("=== 20. With a UI: /step works after /run stop, runs in the background, and /run stop --now stops the agent at once");
+	{
+		const t0 = Date.now();
+		const events = await rpc(["/run stop", "/run retry r3.train", "/step", "/run stop --now"], (evs) => evs.some((e) => e.method === "notify" && /r3\.train stopped; it runs again/.test(e.message ?? "")), 60_000, { FAKE_SLOW_MS: "30000" });
+		const seconds = (Date.now() - t0) / 1000;
+		const notes = events.filter((e) => e.method === "notify").map((e) => e.message ?? "");
+		const s = state();
+		const train = s.steps.find((x) => x.key === "r3.train");
+		const checks = [
+			["/step returned at once and ran in the background", notes.some((n) => /running the next step in the background/.test(n))],
+			["the step started even though the workflow had been stopped", notes.some((n) => /r3\.train → trainer/.test(n))],
+			["/run stop --now was accepted while the agent worked", notes.some((n) => /stopping the agent working now/.test(n))],
+			["the agent stopped long before it would have finished (30 s)", notes.some((n) => /r3\.train stopped; it runs again/.test(n)) && seconds < 25],
+			["state: stopped, the step ready to run again", s.status === "stopped" && train?.status === "pending" && s.autoloop === false],
+		];
+		for (const [label, ok] of checks) {
+			console.log(`  ${ok ? "PASS" : "FAIL"} ${label}`);
+			if (!ok) failures++;
+		}
+		if (checks.some(([, ok]) => !ok)) console.log(`  (${seconds.toFixed(1)}s) notes:\n${notes.map((n) => `    ${n.slice(0, 160)}`).join("\n")}\n  r3.train: ${JSON.stringify(train)}`);
 		console.log();
 	}
 } finally {

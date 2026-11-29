@@ -383,6 +383,27 @@ test("adopting: facts are collected with code, then adopt-scout → adopt-resear
 	}
 });
 
+test("/step after /run stop: the workflow becomes active again for one step, autoloop stays off; a finished workflow refuses", async () => {
+	const h = harness(happy);
+	try {
+		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
+		await h.engine.runOne(); // scout
+		h.engine.stop();
+		assert.equal(await h.engine.runOne(), undefined, "a stopped workflow runs nothing by itself");
+		assert.equal(h.engine.prepareStep(), undefined);
+		assert.equal(h.engine.state!.status, "active");
+		assert.equal(h.engine.state!.autoloop, false);
+		const ran = await h.engine.runOne();
+		assert.equal(ran?.key, "r0.research.t1", "exactly the next step");
+		h.engine.state!.status = "done";
+		h.engine.state!.stopReason = "rank 1 reached";
+		h.engine.store.save(h.engine.state!, "test");
+		assert.match(h.engine.prepareStep()!, /finished \(rank 1 reached\)/);
+	} finally {
+		h.cleanup();
+	}
+});
+
 test("status shows what runs, waits and needs the user", async () => {
 	const h = harness(happy, async () => ({ code: 0, stdout: "running", stderr: "" }));
 	try {
