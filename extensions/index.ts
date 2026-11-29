@@ -1,25 +1,40 @@
 /**
- * pi-competition-package
+ * custom-competition-package
  *
  * /init [--force] [--dry-run]
- *     Copy the package's prompt templates (templates/prompts/*.md) into <repo>/.pi/prompts/, where
- *     Pi loads them as project commands (/brief, /plan, /solve, …). Edit them there; /init never
- *     overwrites an edited file unless --force (which keeps a .bak copy).
+ *     Copy the package's templates into the repository, where they are edited per competition:
+ *       templates/prompts/*.md     → .pi/prompts/      project commands (/brief, /plan, …)
+ *       templates/agents/*.md      → .pi/agents/       competition agents for custom-pi-subagent-package
+ *       templates/competition/*.md → .pi/competition/  resources.md, proposal template
+ *     adds local-only workflow paths (docs/, results, state) to .gitignore, and detects work already
+ *     done in the repository (a running competition being adopted), listed in
+ *     .pi/competition/adopt-inventory.json for the agents to read.
+ *     Never overwrites an edited file unless --force (which keeps a .bak copy).
  *
- * The templates are not loaded by Pi straight from the package: only the copies in the repository
- * are, so a command never exists twice.
+ * At startup it warns when the packages the workflow relies on are not loaded:
+ * custom-pi-subagent-package (the `subagent` tool) and custom-multi-account-package (`/pool`).
+ *
+ * The durable workflow engine described in DESIGN.md is not implemented yet.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { applyInit, formatInitReport, type InitItem, listTemplates, planInit } from "../src/init.ts";
+import { formatInventory, hasEarlierWork, scanProject } from "../src/adopt.ts";
+import { applyInit, asAgent, asCommand, asFile, ensureGitignore, formatInitReport, type InitGroup, listTemplates, planInit } from "../src/init.ts";
+import { missingPrerequisites } from "../src/prereqs.ts";
 
 const PREFIX = "competition";
-const TEMPLATES_DIR = fileURLToPath(new URL("../templates/prompts/", import.meta.url));
+const templatesDir = (name: string) => fileURLToPath(new URL(`../templates/${name}/`, import.meta.url));
 const INIT_FLAGS = ["--force", "--dry-run"];
 /** Project files that make Pi ask for project trust (docs/security.md). */
-const TRUST_GATED = [".pi/settings.json", ".pi/mcp.json", ".pi/extensions", ".pi/skills", ".pi/prompts", ".pi/themes", ".pi/SYSTEM.md", ".pi/APPEND_SYSTEM.md"];
+const TRUST_GATED = [".pi/settings.json", ".pi/mcp.json", ".pi/extensions", ".pi/skills", ".pi/prompts", ".pi/themes", ".pi/SYSTEM.md", ".pi/APPEND_SYSTEM.md", ".pi/agents"];
+
+const GROUPS = [
+	{ title: "Prompt templates", source: "prompts", target: [".pi", "prompts"], show: asCommand },
+	{ title: "Agents", source: "agents", target: [".pi", "agents"], show: asAgent },
+	{ title: "Workflow files", source: "competition", target: [".pi", "competition"], show: asFile },
+] as const;
 
 export default function competition(pi: ExtensionAPI) {
 	/** Show in the TUI, or print when there is no UI (`pi -p "/init"`). */
@@ -28,10 +43,20 @@ export default function competition(pi: ExtensionAPI) {
 		else (level === "error" ? console.error : console.log)(message);
 	};
 
-	// ---- /init ---------------------------------------------------------------------------------
+	// ---- required packages ------------------------------------------------------------------------
+
+	pi.on("session_start", (_event, ctx) => {
+		const missing = missingPrerequisites(
+			pi.getAllTools().map((t) => t.name),
+			pi.getCommands().map((c) => c.name),
+		);
+		if (missing.length > 0) say(ctx, `${PREFIX}: the competition workflow needs ${missing.join(" and ")}. Install it, then restart Pi.`, "warning");
+	});
+
+	// ---- /init ------------------------------------------------------------------------------------
 
 	pi.registerCommand("init", {
-		description: "Copy the competition prompt templates into this repo's .pi/prompts/ (editable there): /init [--force] [--dry-run]",
+		description: "Copy the competition prompts, agents and workflow files into this repo (editable there): /init [--force] [--dry-run]",
 		getArgumentCompletions: (prefix) => {
 			const typing = prefix.split(/\s+/).pop() ?? "";
 			const done = prefix.slice(0, prefix.length - typing.length);
@@ -47,33 +72,60 @@ export default function competition(pi: ExtensionAPI) {
 			}
 			const force = words.includes("--force");
 			const dryRun = words.includes("--dry-run");
-			const targetDir = join(ctx.cwd, ".pi", "prompts");
 
 			try {
+				// Before copying anything: what was already in the repository.
+				const inventory = scanProject(ctx.cwd);
+				const adopting = hasEarlierWork(inventory);
+
 				// A project with nothing trust-gated counts as trusted only because there was nothing to
-				// trust; once .pi/prompts exists, Pi asks. Only a real trust decision loads the prompts.
+				// trust; once .pi/prompts exists, Pi asks. Only a real trust decision loads the files.
 				const trustRequiredBefore = TRUST_GATED.some((p) => existsSync(join(ctx.cwd, p)));
-				const templates = listTemplates(TEMPLATES_DIR);
-				let items: InitItem[] = planInit(templates, targetDir, force);
-				const replacing = items.filter((i) => i.action === "overwrite").map((i) => i.name);
+				const planned = GROUPS.map((g) => {
+					const templates = listTemplates(templatesDir(g.source));
+					const targetDir = join(ctx.cwd, ...g.target);
+					return { group: g, templates, targetDir, items: planInit(templates, targetDir, force) };
+				});
+
+				const replacing = planned.flatMap((p) => p.items.filter((i) => i.action === "overwrite").map((i) => `${p.group.title.toLowerCase()}: ${p.group.show(i.name)}`));
 				if (!dryRun && replacing.length > 0 && ctx.hasUI) {
-					const ok = await ctx.ui.confirm(
-						"Replace edited prompts?",
-						`${replacing.join(", ")} differ from the package's templates. Replace them? (a .bak copy of each is kept)`,
-					);
+					const ok = await ctx.ui.confirm("Replace edited files?", `${replacing.join(", ")} differ from the package's templates. Replace them? (a .bak copy of each is kept)`);
 					if (!ok) {
 						say(ctx, `${PREFIX}: nothing replaced`);
 						return;
 					}
 				}
-				if (!dryRun) items = applyInit(items, templates, targetDir);
+
+				const groups: InitGroup[] = planned.map((p) => ({
+					title: p.group.title,
+					targetDir: p.targetDir,
+					show: p.group.show,
+					items: dryRun ? p.items : applyInit(p.items, p.templates, p.targetDir),
+				}));
+				const gitignore = ensureGitignore(ctx.cwd, dryRun);
+
+				let adoptNote = "";
+				if (adopting) {
+					const inventoryPath = join(ctx.cwd, ".pi", "competition", "adopt-inventory.json");
+					if (!dryRun) {
+						mkdirSync(join(ctx.cwd, ".pi", "competition"), { recursive: true });
+						writeFileSync(inventoryPath, `${JSON.stringify(inventory, null, 2)}\n`);
+					}
+					adoptNote = [
+						"",
+						"Earlier work found in this repository (adopting a running competition):",
+						formatInventory(inventory),
+						`${dryRun ? "Would list" : "Listed"} in ${inventoryPath}.`,
+						"The agents read it to fill docs/ from what exists (the adopt step). The workflow engine that runs that step is not implemented yet; until then, ask the scout and researcher to do it.",
+					].join("\n");
+				}
 
 				const trusted = ctx.isProjectTrusted() && trustRequiredBefore;
-				const changed = items.some((i) => i.action === "create" || i.action === "overwrite");
+				const changed = groups.some((g) => g.items.some((i) => i.action === "create" || i.action === "overwrite"));
 				const reload = !dryRun && changed && trusted && ctx.hasUI;
-				say(ctx, `${PREFIX}: ${formatInitReport(items, targetDir, { dryRun, trusted, reloaded: reload })}`);
+				say(ctx, `${PREFIX}: ${formatInitReport(groups, { dryRun, trusted, reloaded: reload, gitignore })}${adoptNote}`);
 				if (reload) {
-					// Make the new project commands available now. Terminal for this handler.
+					// Make the new project commands and agents available now. Terminal for this handler.
 					try {
 						await ctx.reload();
 					} catch (error) {

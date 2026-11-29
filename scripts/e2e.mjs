@@ -3,9 +3,11 @@
 //
 //   npm run e2e            (or: node scripts/e2e.mjs [--keep])
 //
-// Checks /init (create, up to date, keep edits, --force with backup, dry run), that the copied
-// prompts really are commands (and that an edit in the repo is what runs), and that the package adds
-// no tool or MCP server of its own.
+// Checks /init (create, up to date, keep edits, --force with backup, dry run) for prompts, agents and
+// workflow files, the .gitignore entries, that the copied prompts really are commands (and that an
+// edit in the repo is what runs), that the package adds no tool or MCP server of its own, the warning
+// about missing required packages, that custom-pi-subagent-package (sibling folder, if present) lists
+// the copied agents, and the detection of earlier work (adopting a running competition).
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -14,6 +16,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PKG = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// custom-pi-subagent-package in a sibling folder (optional): checks that it loads the copied agents.
+const SUBAGENTS = ["custom-pi-subagent-package", "pi-subagent-package"].map((n) => join(PKG, "..", n)).find((p) => existsSync(join(p, "extensions", "index.ts")));
 const KEEP = process.argv.includes("--keep");
 const KEY = "sk-ant-api03-fake-competition";
 
@@ -65,7 +69,8 @@ function killTree(child) {
 }
 
 function pi(...args) {
-	const command = ["pi", "-e", PKG, "--no-session", ...args].map(quote).join(" ");
+	const extra = args[0] === "+subagents" ? (args.shift(), ["-e", SUBAGENTS]) : [];
+	const command = ["pi", "-e", PKG, ...extra, "--no-session", ...args].map(quote).join(" ");
 	return new Promise((ok) => {
 		const child = spawn(command, { shell: true, cwd: project, stdio: ["ignore", "pipe", "pipe"], env });
 		let out = "";
@@ -94,21 +99,35 @@ async function scenario(title, args, checks) {
 }
 const files = () => (existsSync(prompts) ? readdirSync(prompts).sort() : []);
 const SEVEN = ["brief.md", "plan.md", "research.md", "review.md", "solve.md", "submit.md", "test.md"];
+const agentsDir = join(project, ".pi", "agents");
+const workflowDir = join(project, ".pi", "competition");
+const list = (d) => (existsSync(d) ? readdirSync(d).sort() : []);
+const gitignore = () => (existsSync(join(project, ".gitignore")) ? readFileSync(join(project, ".gitignore"), "utf8") : "");
+const EIGHT = ["critic.md", "planner.md", "researcher.md", "reviewer.md", "scout.md", "solver.md", "submitter.md", "trainer.md"];
 
 try {
 	await scenario("1. Dry run writes nothing", ["-p", "/init --dry-run"], (out) => [
 		["lists what it would create", /would create: \/brief, \/plan, \/research, \/review, \/solve, \/submit, \/test/.test(out)],
-		["no file written", files().length === 0],
+		["lists the agents", /would create: critic, planner, researcher, reviewer, scout, solver, submitter, trainer/.test(out)],
+		["lists the workflow files", /would create: proposal-template\.md, resources\.md/.test(out)],
+		["lists the .gitignore entries", /Would add to .*\.gitignore: docs\//.test(out)],
+		["no file written", files().length === 0 && list(agentsDir).length === 0 && gitignore() === ""],
+		["warns about the missing required packages", /needs custom-pi-subagent-package .* and custom-multi-account-package/.test(out)],
+		["a fresh repository is not adopted", !/Earlier work found/.test(out)],
 	]);
 
 	await scenario("2. /init copies the prompts into the repo", ["-p", "/init"], (out) => [
 		["reports the commands", /created: \/brief, \/plan, \/research, \/review, \/solve, \/submit, \/test/.test(out)],
 		["files are in .pi/prompts", files().join() === SEVEN.join()],
+		["agents are in .pi/agents", list(agentsDir).join() === EIGHT.join()],
+		["workflow files are in .pi/competition", list(workflowDir).join() === "proposal-template.md,resources.md"],
+		[".gitignore keeps docs/ and results local", /^docs\/$/m.test(gitignore()) && /^\.pi\/competition\/runs\/$/m.test(gitignore())],
 		["explains project trust", /run \/trust, then \/reload/.test(out)],
 	]);
 
 	await scenario("3. Running it again changes nothing", ["-p", "/init"], (out) => [
 		["all up to date", /already up to date: \/brief, \/plan/.test(out) && !/created/.test(out)],
+		[".gitignore not touched again", /local-only paths already ignored/.test(out)],
 	]);
 
 	writeFileSync(join(prompts, "plan.md"), "---\ndescription: my plan\n---\nMY OWN PLAN PROMPT for: $@\n");
@@ -136,6 +155,28 @@ try {
 	]);
 
 	await scenario("9. Unknown option", ["-p", "/init --bogus"], (out) => [["explained", /unknown option --bogus/.test(out)]]);
+
+	if (SUBAGENTS) {
+		await scenario("10. custom-pi-subagent-package lists the copied agents (trusted project)", ["+subagents", "--approve", "-p", "/agents"], (out) => [
+			["all eight project agents", EIGHT.every((f) => out.includes(`${f.replace(".md", "")} (project)`))],
+			["the project scout replaces the packaged one", /scout \(project\) — Competition intelligence/.test(out)],
+			["no warning about the subagent package", !/needs custom-pi-subagent-package/.test(out)],
+		]);
+	} else console.log("=== 10. skipped: custom-pi-subagent-package not found next to this package\n");
+
+	writeFileSync(join(project, "train.py"), "print(1)\n");
+	mkdirSync(join(project, "models"), { recursive: true });
+	writeFileSync(join(project, "models", "fold0.pt"), "w");
+	writeFileSync(join(project, "submission.csv"), "id,y\n");
+	await scenario("11. Earlier work is detected (adopting a running competition)", ["-p", "/init"], (out) => {
+		const path = join(workflowDir, "adopt-inventory.json");
+		const inv = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+		return [
+			["reported", /Earlier work found in this repository/.test(out) && /code\/notebooks: 1 \(train\.py\)/.test(out)],
+			["inventory written", inv.code?.join() === "train.py" && inv.weights?.join() === "models/fold0.pt" && inv.submissions?.join() === "submission.csv"],
+			["files copied by /init are not counted as earlier work", (inv.notes ?? []).length === 0 && (inv.code ?? []).every((f) => !f.startsWith(".pi"))],
+		];
+	});
 } finally {
 	server.close();
 	if (KEEP) console.log(`Kept: ${root}`);
