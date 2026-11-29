@@ -94,6 +94,8 @@ test("a whole round: debate, plan, train on Kaggle (checker), collect, review, s
 		assert.equal(h.engine.state!.competition.deadline, "2027-02-01T00:00:00Z");
 		assert.match(h.tasks.find((t) => t.key === "r0.critic.t2")!.task, /FINAL turn/);
 		assert.match(h.tasks[0]!.task, /\*\*Goal: rank 1 on the final \(private\) leaderboard\.\*\*/);
+		assert.ok(h.logs.includes("competition: ✓ r0.scout (scout) done after 0s: read — next: r0.research.t1 (researcher)"), "the end of each step is announced, with what comes next");
+		assert.ok(h.logs.some((l) => /^competition: ⏳ r1\.train \(trainer\) after 0s: training on kaggle; next check \d\d:\d\d$/.test(l)), "a launched training says when it is checked");
 
 		// Not finished yet: the step keeps sleeping, no agent is called.
 		h.advance(601_000);

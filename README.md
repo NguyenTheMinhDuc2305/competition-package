@@ -17,7 +17,7 @@ The workflow needs the two other packages (Pi warns at startup when one is missi
 ```bash
 pi install git:github.com/NguyenTheMinhDuc2305/multi-account-package@v0.3.1
 pi install git:github.com/NguyenTheMinhDuc2305/pi-subagent-package@v0.4.0
-pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.0
+pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.1
 ```
 
 - **custom-pi-subagent-package 0.4.0 or newer** is required: the workflow runs agents through its `subagents:run` channel.
@@ -52,6 +52,27 @@ From the competition's repository:
 | `/run retry <step>` | Run a step's agent again (its earlier result is set aside) |
 | `/run stop [--now]` | Stop; `--now` also stops the agent working now (its step runs again later) |
 | `/run resume` | Continue a stopped workflow (Pi's own `/resume` is for sessions) |
+
+## Watching it work
+
+While an agent works on a step, a live panel above the editor shows it (refreshed every second, removed when the step ends):
+
+```text
+🏁 r0.scout · scout · 3m12s — reading the competition, downloading and processing the data
+   anthropic-account-2/claude-opus-5-5:medium · pool anthropic · new session
+   ✓ mcp__browsermcp__browser {"commands":"tab new https://www.kaggle.com/competitions/…"}
+   ▸ $ kaggle competitions download -c demo-comp
+   turns 3 · in 45k · out 2k · cache 30k · $0.42
+```
+
+Step, agent, elapsed time and purpose; model and account (and any account switch); the latest actions (▸ = running now); usage. When a step ends, one line says so and what comes next:
+
+```text
+competition: ✓ r0.scout (scout) done after 12m03s: Overview.md and Data.md written; data on MinIO — next: r0.research.t1 (researcher)
+competition: ⏳ r1.train (trainer) after 2m10s: training on kaggle; next check 14:15
+```
+
+The status bar shows the current step at all times; `/run status` shows everything. Each agent's full session is in the file `/agents` lists (open it with `pi --session <file>`).
 
 ## How it works
 

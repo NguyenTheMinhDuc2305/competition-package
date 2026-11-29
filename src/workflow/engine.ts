@@ -21,6 +21,7 @@ import type { CheckSpec, Competition, RunState, Step, StepKind } from "../engine
 import { loadConfig, type WorkflowConfig, writeDefaultConfig } from "./config.ts";
 import { appendProgress, type ProgressEntry, writeProgressDocs } from "./progress.ts";
 import { validateResult } from "./results.ts";
+import { clock, elapsed } from "./live.ts";
 import { buildTask } from "./tasks.ts";
 
 export interface AgentRun {
@@ -295,6 +296,7 @@ export class Engine {
 			if (valid.ok) {
 				delete step.error;
 				this.#complete(step, valid.value);
+				this.#announce(step);
 				this.store.save(s, (step.status as Step["status"]), { step: step.key, result: valid.value });
 				return;
 			}
@@ -302,6 +304,28 @@ export class Engine {
 		} else problem = run.status !== "done" ? `the agent ${run.status}: ${run.error ?? "no details"}` : `${got.error} (the agent must write it last)`;
 		this.#fail(step, problem);
 		this.store.save(s, "attempt-failed", { step: step.key, problem, retries: step.retries });
+	}
+
+	/** Say that a step's agent finished, with its summary and what comes next. */
+	#announce(step: Step) {
+		const s = this.state!;
+		const took = step.startedAt ? ` after ${elapsed(this.#now().getTime() - Date.parse(step.startedAt))}` : "";
+		const summary = typeof step.result?.summary === "string" ? `: ${step.result.summary.replace(/\s+/g, " ").slice(0, 160)}` : "";
+		const hhmm = clock;
+		if (step.status === "sleeping") {
+			this.#log(`competition: ⏳ ${step.key} (${step.agent})${took}: ${step.wait?.reason}; next check ${hhmm(step.wait?.nextCheckAt)}`);
+			return;
+		}
+		if (step.status !== "done") return; // waiting for the user: already said
+		const next = s.steps.filter((x) => x !== step && OPEN.has(x.status)).at(-1);
+		const then = !next
+			? ""
+			: next.status === "sleeping"
+				? ` — next: ${next.key} (${next.agent}) at ${hhmm(next.wait?.nextCheckAt)}`
+				: next.status === "waiting_user"
+					? ` — next: ${next.key} needs you`
+					: ` — next: ${next.key} (${next.agent})`;
+		this.#log(`competition: ✓ ${step.key} (${step.agent}) done${took}${summary}${then}`);
 	}
 
 	#fail(step: Step, problem: string) {

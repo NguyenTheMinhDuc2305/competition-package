@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1]
+
+- Live progress panel above the editor while a workflow step's agent works: step, agent, elapsed time, purpose, model/account/pool (and account switches), the latest actions (the running one marked), usage. Refreshed every second; removed when the step ends.
+- One line when each step ends, with the agent's summary and what comes next (or when a launched training is checked next).
+- Times are shown as 24-hour HH:MM whatever the system locale.
+- e2e: the panel, the end-of-step lines and the status bar checked in a real Pi in RPC mode (UI events).
+
 ## [0.3.0]
 
 - **The durable multi-agent workflow** (DESIGN.md): `/run start|status|done|retry|stop|resume`, `/step`, `/autoloop`. Round 0 (scout, researcher ⇄ critic debate), then rounds of plan → solve → train → collect → cleanup → review → submit → score, with scheduled discussion checks and requests to the scout.

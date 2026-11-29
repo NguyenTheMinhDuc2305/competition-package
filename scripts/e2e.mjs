@@ -80,11 +80,22 @@ const answer = (key) => {
 };
 export default function (pi) {
 	pi.registerTool({ name: "subagent", label: "subagent", description: "fake", parameters: { type: "object", properties: {} }, execute: async () => ({ content: [] }) });
-	pi.events.on("subagents:run", (req) => {
+	pi.events.on("subagents:run", async (req) => {
 		const m = /\`(\\.pi\\/competition\\/results\\/([^\`]+)\\.json)\`/.exec(req.task);
 		if (!m) return req.reply({ status: "failed", output: "", error: "no result path" });
 		appendFileSync(join(ROOT, ${JSON.stringify(CALLS_NAME)}), req.agent + ":" + m[2] + "\\n");
 		writeFileSync(join(ROOT, "last-task.md"), req.task);
+		// Report progress like the real subagent package does (its RunView), then finish.
+		const view = { agent: req.agent, status: "running", model: "anthropic-account-2/claude-opus-5-5", thinking: "medium", pool: "anthropic", switches: [], priorMessages: 4, items: [], usage: { turns: 0, input: 0, output: 0, cacheRead: 0, cost: 0 } };
+		const tick = () => new Promise((r) => setTimeout(r, 150));
+		view.items.push({ kind: "tool", name: "read", summary: "read docs/Overview.md" });
+		view.usage = { turns: 1, input: 12000, output: 800, cacheRead: 9000, cost: 0.05 };
+		req.onProgress?.(structuredClone(view));
+		await tick();
+		view.items.push({ kind: "tool", name: "bash", summary: "$ kaggle kernels output me/r2 -p .pi/competition/runs/r2" });
+		view.usage = { turns: 2, input: 30000, output: 2100, cacheRead: 25000, cost: 0.12 };
+		req.onProgress?.(structuredClone(view));
+		await tick();
 		const path = join(process.cwd(), m[1]);
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, JSON.stringify(answer(m[2])));
@@ -118,6 +129,57 @@ function pi(...args) {
 			clearTimeout(timer);
 			ok({ out: out.split("\n").filter((l) => !/No models available|docs.(providers|models)\.md/.test(l)).join("\n").trim(), code });
 		});
+	});
+}
+
+/** Pi in RPC mode: send prompts (commands), collect UI events until `done(events)` or a timeout. */
+function rpc(prompts, done, timeoutMs = 120_000) {
+	const command = ["pi", "-e", PKG, "-e", FAKE_AGENTS, "--no-session", "--approve", "--mode", "rpc"].map(quote).join(" ");
+	return new Promise((ok) => {
+		const child = spawn(command, { shell: true, cwd: project, stdio: ["pipe", "pipe", "pipe"], env });
+		const events = [];
+		let buffer = "";
+		let finished = false;
+		let exited = false;
+		const finish = () => {
+			if (finished) return;
+			finished = true;
+			clearTimeout(timer);
+			child.stdin.end();
+			if (exited) return ok(events);
+			killTree(child);
+			// Resolve once the process has exited (Windows keeps its working folder locked until then).
+			const fallback = setTimeout(() => ok(events), 15_000);
+			child.on("close", () => {
+				clearTimeout(fallback);
+				setTimeout(() => ok(events), 500);
+			});
+		};
+		const timer = setTimeout(finish, timeoutMs);
+		child.on("close", () => (exited = true));
+		child.stdout.on("data", (d) => {
+			buffer += d;
+			let nl;
+			while ((nl = buffer.indexOf("\n")) >= 0) {
+				const line = buffer.slice(0, nl).trim();
+				buffer = buffer.slice(nl + 1);
+				if (!line.startsWith("{")) continue;
+				try {
+					const e = JSON.parse(line);
+					if (e.type === "extension_ui_request") events.push(e);
+				} catch {}
+			}
+			if (done(events)) setTimeout(finish, 300);
+		});
+		child.on("close", finish);
+		let i = 0;
+		const send = () => {
+			if (i >= prompts.length) return;
+			child.stdin.write(`${JSON.stringify({ id: `p${i}`, type: "prompt", message: prompts[i] })}\n`);
+			i++;
+			setTimeout(send, 1500);
+		};
+		setTimeout(send, 2500);
 	});
 }
 
@@ -266,6 +328,32 @@ try {
 	await scenario("18. /run stop, then nothing runs", ["+fake-agents", "--approve", "-p", "/run stop"], (out) => [
 		["stopped", /stopped\. \/run resume continues/.test(out) && state().status === "stopped" && state().autoloop === false],
 	]);
+
+	// With a UI (RPC mode forwards UI calls as JSON events): the live panel and the end-of-step lines.
+	console.log("=== 19. With a UI: the live progress panel while an agent works, and a line when each step ends");
+	{
+		const events = await rpc(["/run resume", "/run done r2.train"], (evs) => evs.some((e) => e.method === "notify" && /needs you/.test(e.message ?? "") && /r3\.train/.test(e.message ?? "")));
+		const widgets = events.filter((e) => e.method === "setWidget" && e.widgetKey === "competition-live");
+		const shown = widgets.filter((e) => Array.isArray(e.widgetLines));
+		const collect = shown.filter((e) => /^🏁 r2\.collect · trainer · \d+s — downloading and checking the results, cleaning up$/.test(e.widgetLines[0]));
+		const last = collect.at(-1)?.widgetLines ?? [];
+		const notes = events.filter((e) => e.method === "notify").map((e) => e.message);
+		const checks = [
+			["the panel shows the running step, agent, time and purpose", collect.length > 0],
+			["…model and account, pool, session", last[1] === "   anthropic-account-2/claude-opus-5-5:medium · pool anthropic · continues its session (4 msgs)"],
+			["…the latest actions, the running one marked", last.includes("   ✓ read docs/Overview.md") && last.includes("   ▸ $ kaggle kernels output me/r2 -p .pi/competition/runs/r2")],
+			["…usage", last.includes("   turns 2 · in 30k · out 2k · cache 25k · $0.12")],
+			["the panel is removed after each step", widgets.filter((e) => !Array.isArray(e.widgetLines)).length >= 4 && !Array.isArray(widgets.at(-1)?.widgetLines)],
+			["a line says when a step ends, and what is next", notes.some((n) => /^competition: ✓ r2\.collect \(trainer\) done after \d+s: files verified — next: r2\.review \(reviewer\)$/.test(n))],
+			["the status bar follows the agent's actions", events.some((e) => e.method === "setStatus" && /^🏁 r2\.collect · trainer · \$ kaggle kernels output/.test(e.statusText ?? ""))],
+		];
+		for (const [label, ok] of checks) {
+			console.log(`  ${ok ? "PASS" : "FAIL"} ${label}`);
+			if (!ok) failures++;
+		}
+		if (checks.some(([, ok]) => !ok)) console.log(JSON.stringify(collect.at(-1) ?? widgets.slice(0, 3), null, 1).slice(0, 2000));
+		console.log();
+	}
 } finally {
 	server.close();
 	if (KEEP) console.log(`Kept: ${root}`);

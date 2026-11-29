@@ -22,12 +22,15 @@ import { hasEarlierWork, scanProject } from "../src/adopt.ts";
 import { defaultExec } from "../src/engine/checkers.ts";
 import { HEARTBEAT_MS } from "../src/engine/store.ts";
 import { type AgentRun, Engine } from "../src/workflow/engine.ts";
+import { clock, type LiveView, renderLive, STEP_TITLES } from "../src/workflow/live.ts";
 import { parseStartArgs } from "../src/workflow/start-args.ts";
 
 const PREFIX = "competition";
 const SUBAGENTS_RUN = "subagents:run";
 const MAX_TIMER_MS = 60 * 60_000;
 const BUSY_RETRY_MS = 30_000;
+const LIVE_KEY = "competition-live";
+const LIVE_REFRESH_MS = 1000;
 const REQUIRED_AGENTS = ["scout", "researcher", "critic", "planner", "solver", "trainer", "reviewer", "submitter"];
 
 export function registerWorkflow(pi: ExtensionAPI) {
@@ -64,27 +67,69 @@ export function registerWorkflow(pi: ExtensionAPI) {
 		if (waiting) return `🏁 ⏸ ${waiting.key} needs you`;
 		const next = e.nextWakeAt();
 		const sleeping = s.steps.find((x) => x.status === "sleeping");
-		if (sleeping && next) return `🏁 ⏳ ${sleeping.key} · ${new Date(next).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+		if (sleeping && next) return `🏁 ⏳ ${sleeping.key} · ${clock(next)}`;
 		return `🏁 round ${s.round}${s.autoloop ? " · auto" : ""}`;
 	};
 	const refreshStatus = () => engine && setStatus(statusLine(engine));
 
-	/** Run one agent through custom-pi-subagent-package. */
+	// ---- live progress panel (above the editor, while an agent works) ------------------------------------
+
+	let live: { step: { key: string; agent: string; round: number; title: string }; view?: LiveView; startedAt: number; timer: ReturnType<typeof setInterval> } | undefined;
+
+	const renderPanel = () => {
+		if (!live) return;
+		try {
+			if (ctxRef?.hasUI) ctxRef.ui.setWidget(LIVE_KEY, renderLive(live.step, live.view, live.startedAt, Date.now()));
+		} catch {
+			// UI gone
+		}
+	};
+	const openPanel = (agent: string) => {
+		closePanel();
+		const busy = engine?.busy;
+		if (!busy || !ctxRef?.hasUI) return;
+		const timer = setInterval(renderPanel, LIVE_REFRESH_MS);
+		timer.unref?.();
+		live = { step: { key: busy.key, agent, round: busy.round, title: STEP_TITLES[busy.kind] ?? busy.kind }, startedAt: Date.now(), timer };
+		renderPanel();
+	};
+	const closePanel = () => {
+		if (!live) return;
+		clearInterval(live.timer);
+		live = undefined;
+		try {
+			if (ctxRef?.hasUI) ctxRef.ui.setWidget(LIVE_KEY, undefined);
+		} catch {
+			// UI gone
+		}
+	};
+
+	/** Run one agent through custom-pi-subagent-package, with the live panel while it works. */
 	const runAgent = (agent: string, task: string, signal?: AbortSignal): Promise<AgentRun> =>
 		new Promise((resolve) => {
 			if (!pi.getAllTools().some((t) => t.name === "subagent")) {
 				resolve({ status: "failed", output: "", error: "custom-pi-subagent-package is not loaded" });
 				return;
 			}
+			openPanel(agent);
+			const key = engine?.busy?.key;
 			pi.events.emit(SUBAGENTS_RUN, {
 				agent,
 				task,
 				signal,
-				onProgress: (view: { status?: string; items?: { label?: string }[] }) => {
-					const last = view.items?.at(-1)?.label;
-					if (engine?.busy) setStatus(`🏁 ${engine.busy.key} · ${agent}${last ? ` · ${String(last).slice(0, 40)}` : ""}`);
+				onProgress: (view: LiveView) => {
+					if (live && live.step.key === key) {
+						live.view = view;
+						renderPanel();
+					}
+					const last = view.items?.at(-1);
+					const what = last?.kind === "tool" ? last.summary : undefined;
+					if (key) setStatus(`🏁 ${key} · ${agent}${what ? ` · ${what.slice(0, 40)}` : ""}`);
 				},
-				reply: (r: AgentRun) => resolve(r),
+				reply: (r: AgentRun) => {
+					closePanel();
+					resolve(r);
+				},
 			});
 		});
 
@@ -206,6 +251,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", () => {
+		closePanel();
 		if (timer) clearTimeout(timer);
 		if (heartbeat) clearInterval(heartbeat);
 		timer = heartbeat = undefined;
