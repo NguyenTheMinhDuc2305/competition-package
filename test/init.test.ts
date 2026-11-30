@@ -172,6 +172,12 @@ test("the shipped agents: the eight roles, valid frontmatter, the rank-1 goal an
 		}
 		if (browsing.has(frontmatter.name!)) assert.deepEqual(frontmatter.mcp, ["browsermcp"], `${t.name}: browser`);
 		else assert.equal(frontmatter.mcp, undefined, `${t.name}: no browser`);
+		if (frontmatter.name === "submitter") {
+			assert.ok(frontmatter.tools.includes("bash"), "submitter can call supported APIs/CLIs");
+			assert.match(body, /authorized to submit autonomously/);
+			assert.match(body, /Preparing a CSV\/notebook or writing instructions is NOT submission/);
+			assert.match(body, /status needs_user/);
+		}
 		assert.match(body, /rank 1/, `${t.name}: states the rank-1 goal`);
 		assert.match(body, /do not see other agents' conversations/, `${t.name}: shares through files`);
 	}

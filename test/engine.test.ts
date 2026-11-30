@@ -289,6 +289,60 @@ test("failed training with successful collection needs no compatibility fallback
 	} finally { h.cleanup(); }
 });
 
+test("Zindi submission uses browser/API autonomously; an access blocker resumes the same submission after /run done", async () => {
+	let blocked = true;
+	const h = harness({ ...happy,
+		scout: () => ({ ...SCOUT, codeCompetition: true }),
+		train: () => ({ summary: "trained", status: "completed", location: "ssh" }),
+		submit: ({ task }) => {
+			assert.match(task, /Submit autonomously after this passing review/);
+			assert.match(task, /Zindi\/other platform: use BrowserMCP/);
+			assert.match(task, /do not create Kaggle resources/);
+			assert.doesNotMatch(task, /PRIVATE Kaggle dataset/);
+			assert.match(task, /check history before any retry/);
+			return blocked ? { summary: "Browser login expired", status: "needs_user", message: "Log into Zindi in the connected browser", protected: ["existing-artifact"] }
+				: { summary: "accepted and scored", status: "scored", lb: 0.9, rank: 2, top1: 0.92 };
+		},
+	});
+	try {
+		await h.engine.start({ name: "Zindi", slug: "zindi", platform: "zindi", adopt: false });
+		await runUntil(h, () => h.engine.step("r1.submit")?.status === "waiting_user");
+		const key = h.engine.step("r1.submit")!.input.key;
+		assert.match(h.engine.step("r1.submit")!.userAction!, /submission access blocked: Log into Zindi/);
+		assert.equal(h.engine.state!.round, 1);
+		assert.equal(h.engine.step("r2.plan"), undefined);
+		assert.ok(h.engine.state!.protected.includes("existing-artifact"));
+		const reviewKey = h.engine.step("r1.submit")!.input.reviewKey;
+		h.reopen();
+		assert.equal(h.engine.step("r1.submit")!.status, "waiting_user", "access blocker survives restart");
+		assert.equal(h.engine.step("r1.submit")!.input.reviewKey, reviewKey);
+		assert.equal(h.engine.step(String(reviewKey))!.result!.verdict, "pass");
+		blocked = false;
+		h.engine.userDone("r1.submit");
+		await h.engine.runOne();
+		assert.equal(h.engine.step("r1.submit")!.input.key, key, "same idempotency key after access restored");
+		assert.equal(h.engine.step("r1.submit")!.status, "done");
+		assert.equal(h.engine.state!.best!.lb, 0.9);
+	} finally { h.cleanup(); }
+});
+
+for (const codeCompetition of [false, true]) test(`Kaggle submission instructions match file/notebook format (code=${codeCompetition})`, async () => {
+	const h = harness({ ...happy,
+		scout: () => ({ ...SCOUT, codeCompetition }),
+		train: () => ({ summary: "trained", status: "completed", location: "kaggle" }),
+		submit: ({ task }) => {
+			assert.match(task, codeCompetition ? /Kaggle notebook competition:.*PRIVATE Kaggle dataset/ : /Kaggle file competition: submit the validated file/);
+			assert.doesNotMatch(task, /Zindi\/other platform:/);
+			return { summary: "submitted", status: "submitted" };
+		},
+	});
+	try {
+		await h.engine.start({ name: "Kaggle", platform: "kaggle", adopt: false });
+		await runUntil(h, () => h.engine.step("r1.submit")?.status === "done");
+		assert.equal(h.engine.step("r1.submit")!.status, "done");
+	} finally { h.cleanup(); }
+});
+
 test("a failed review sends the solver back (bounded), then the round is abandoned and counts as no improvement", async () => {
 	const h = harness({ ...happy, train: () => ({ summary: "done", status: "completed", location: "ssh" }), review: () => ({ summary: "leak", verdict: "fail", issues: ["target leak in fold split"] }) });
 	try {
@@ -296,6 +350,7 @@ test("a failed review sends the solver back (bounded), then the round is abandon
 		await runUntil(h, () => h.engine.step("r2.plan") !== undefined);
 		const solves = h.engine.state!.steps.filter((s: Step) => s.kind === "solve");
 		assert.equal(solves.length, 3, "1 + maxFixAttempts (2)");
+		assert.equal(h.tasks.filter((t) => t.agent === "submitter").length, 0, "autonomy never bypasses a failed review");
 		assert.match(h.tasks.find((t) => t.key === "r1.solve.2")!.task, /fix attempt 2 of this round\. Problem to fix: review failed: leak \(target leak in fold split\)/);
 		assert.equal(h.last().key, "r2.plan");
 		assert.equal(h.engine.state!.noImprovement, 1);

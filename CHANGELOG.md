@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.8]
+
+- Submitter explicitly owns autonomous submission via BrowserMCP or supported platform API/CLI, verifies platform acceptance, and checks history before retrying or switching channels. Solver/planner prepare and hand off artifacts instead of asking the user to upload them.
+- Submission tasks distinguish Kaggle notebook/file competitions from Zindi/other platforms; code-review rules no longer automatically trigger Kaggle notebook/dataset creation.
+- New submit needs_user contract for concrete access blockers and ambiguous upload outcomes: preserves the submission key, review reference and protected resources across restart/resume, rather than skipping the round or claiming success. A passing review remains mandatory.
+- Tests cover platform-specific tasks, blocked-submission recovery, validation and the failed-review gate. Existing projects should refresh templates with /init --force (edited files are backed up).
+
 ## [0.3.7]
 
 - Fix failed-training collection loops: collection status is explicitly about downloading/verifying outputs, not the training outcome. A retried collection verifies existing local files and never launches training; stages that never ran need not produce artifacts.

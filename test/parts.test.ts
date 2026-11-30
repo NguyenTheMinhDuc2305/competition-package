@@ -68,6 +68,9 @@ test("results: every step kind has a schema, and the contracts are enforced", ()
 	assert.ok(validateResult("critic", { summary: "s" }, { final: false }).ok);
 	const scored = validateResult("submit", { summary: "s", status: "scored" });
 	assert.ok(!scored.ok && /lb is required/.test(scored.error));
+	assert.ok(validateResult("submit", { summary: "blocked", status: "needs_user", message: "Reconnect BrowserMCP" }).ok);
+	assert.equal(validateResult("submit", { summary: "blocked", status: "needs_user" }).ok, false);
+	assert.equal(validateResult("submit", { summary: "blocked", status: "needs_user", message: "  " }).ok, false);
 	assert.ok(validateResult("collect", { summary: "s", status: "ok", localPath: "p", cleanup: { done: true, remaining: [] } }).ok);
 });
 

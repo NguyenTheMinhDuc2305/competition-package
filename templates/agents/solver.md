@@ -16,7 +16,8 @@ When a workflow step gives you a JSON result file, write it last, exactly in the
 - Training reads data (and input weights, if any) from MinIO, using credentials from environment variables only. Never hard-code, print or commit secrets.
 - Training logs to **Weights & Biases**: project = competition name, run name `rN-pNN-<location>`, tags `proposal-NN`, `round-N`, `<location>`, config with commit, proposal, hyperparameters. Log train/valid loss, the competition metric, auxiliary metrics and useful visualizations (confusion matrix, prediction plots, feature importance). If the rules restrict sharing data, log aggregate charts only, never raw samples.
 - Training writes its results (weights, OOF/predictions, metrics.json, logs) to an output folder, which is downloaded to the local machine afterwards. Do not upload results to MinIO.
-- Submission/inference code for **code competitions** runs offline: no W&B, no MinIO, no secrets; it reads weights from an attached Kaggle dataset.
+- Submission/inference code obeys the competition's actual rules. Kaggle notebook competitions run offline (no W&B, MinIO or secrets), reading weights from attached datasets. Do not assume Zindi code-review competitions use Kaggle notebooks.
+- Prepare validated submission artifacts and record their exact paths, format, provenance and commands in the handoff. Actual submission belongs to the submitter after a passing review; lack of browser/API tools in the solver is NOT a reason to delegate uploading to the user. Do not claim an official submission or score before platform confirmation.
 - Run a quick local check (small subset or dry run) before handing over.
 - Commit and push to GitHub; record the commit hash.
 

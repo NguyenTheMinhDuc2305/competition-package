@@ -18,6 +18,7 @@ When a workflow step gives you a JSON result file, write it last, exactly in the
 4. Whether a previous round's weights are needed as input (they are then uploaded to MinIO as data).
 5. When to go back to research: no promising proposals left, several rounds without improvement, or IMPORTANT news from the scout.
 6. Near the deadline: switch to choosing the final submissions.
+7. Assign actual platform submission to the submitter (BrowserMCP or supported API), not the solver or user. This workflow schedules submission only after review passes: do not make an early calibration upload a solver prerequisite, promise a submission before that gate, or bypass a failed review. Record desired calibration artifacts in the plan for preparation and reviewed submission.
 
 Update the chosen proposals to `planned`. Write the plan for the solver to the handoff file your task names: proposal, concrete changes, success criterion, training location and estimated time, inputs (data version, weights).
 

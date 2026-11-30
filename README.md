@@ -248,6 +248,14 @@ Waiting never costs model calls: a sleeping step has a checker (Kaggle kernel st
 - **Agent files** in `.pi/agents/`: instructions, tools, browser access per agent.
 - **Models and accounts**: `/agent-model`, and the pools of custom-multi-account-package (`/pool`).
 
+### Autonomous submission
+
+The submitter uses BrowserMCP (`mcp: [browsermcp]`) or a supported platform API/CLI through `bash` to submit after a passing review; no manual upload or additional approval is normally required. Kaggle file/notebook submissions follow their respective API workflows. Zindi follows its actual submission page and rules: a code-review requirement does not imply a Kaggle notebook. Keep BrowserMCP connected and logged in, or configure the platform API credentials through environment variables.
+
+The submitter records platform acceptance and checks submission history before retrying or switching channels. Login, access, CAPTCHA, enrollment/terms, or ambiguous upload outcomes are explicit `needs_user` blockers, not successful submissions. Resolve the blocker, then `/run done <submit-step>`: the same submission key is reused and history is checked before continuing. A failed review still prevents submission. Calibration files requested by the planner are prepared by the solver but submitted by the submitter only after review; this does not add a separate pre-review calibration stage.
+
+Existing projects: after updating/reloading the extension, use `/init --force` to refresh submitter/planner/solver instructions (restore intentional edits from the `.bak` files, including resources.md).
+
 ## Troubleshooting
 
 **Training failed but collection keeps asking for help:** collection `status` describes the download, not the training. After loading the latest extension, `/run done rN.collect` requeues collection so the trainer can verify existing local logs/partial outputs (without relaunching training). Report `status: "ok"` once verified; failed training then routes to a solver fix, followed by a new training attempt. For legacy contradictory results (`status: "failed"` plus cleanup done), the engine requires a fresh `downloadVerified: true` attestation and nonempty files inside that round's local run directory before accepting collection. Cleanup alone is never proof of a successful download. Older successful collection results remain compatible.

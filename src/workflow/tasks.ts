@@ -192,10 +192,16 @@ function body(step: Step, ctx: TaskContext): string[] {
 				`- ${W}/handoff/${str(i.reviewKey)}.md (the reviewer passed this result), the results in ${W}/runs/r${r}/, docs/Overview.md (format, daily limit, code-competition rules), docs/Progress.md.`,
 				"## Do",
 				`- Idempotency key for this submission: **${str(i.key)}**. Put it in the submission description/message. If an earlier attempt may have submitted (see your handoff ${handoff}), check the platform first and never submit twice.`,
+				"- Submit autonomously after this passing review: use the platform's supported API/CLI via bash or BrowserMCP. Do not hand files to the user to submit or ask for another approval. File preparation alone is not submission.",
 				"- Check the format and the remaining submissions today; if none remain: status limit_reached with resetAt.",
-				ctx.state.competition.codeCompetition
-					? "- Code competition: put the needed weights (from local results) in a PRIVATE Kaggle dataset, create an offline inference-only notebook (no internet, no W&B, no secrets), dry-run it within the runtime limit, then submit. List the notebook and dataset in protected (never deleted)."
-					: "- Submit the file (Kaggle API for Kaggle; otherwise the browser).",
+				ctx.state.competition.platform === "kaggle"
+					? ctx.state.competition.codeCompetition
+						? "- Kaggle notebook competition: put needed weights in a PRIVATE Kaggle dataset; prepare and dry-run an offline inference-only notebook (no internet, W&B or secrets). Submit the correct notebook version via the Kaggle API/CLI or browser. List the notebook and dataset in protected (never deleted)."
+						: "- Kaggle file competition: submit the validated file via the Kaggle API/CLI; use BrowserMCP if the API is unavailable."
+					: "- Zindi/other platform: use BrowserMCP with the authenticated browser, or a documented and configured official API. Read the actual submission page and rules: code review does not automatically mean notebook submission. Upload the required CSV/artifact; do not create Kaggle resources for this platform unless its rules explicitly require them.",
+				"- Discover browser actions using tool_search or the MCP gateway. If API access is unavailable, try the authenticated browser (and vice versa for a supported, configured API). Never invent endpoints, export browser cookies or bypass CAPTCHA/access controls.",
+				"- Verify actual acceptance in submission history and record the submission ID/URL, filename/version, timestamp and key in the handoff. After an uncertain upload outcome, check history before any retry or change of channel to avoid duplicates. If acceptance remains uncertain, report needs_user without another upload.",
+				"- If genuinely blocked by login, permissions, enrollment/terms, CAPTCHA or unavailable tools, report status needs_user with message describing the minimal action needed; do not report submitted/scored without platform evidence. After /run done, check submission history first, then finish submission yourself.",
 				"- If the score is already shown: status scored with lb, rank and the rank-1 score (top1). Otherwise status submitted with a check (Kaggle: kaggle-submission with this key; elsewhere: agent).",
 				`- Write your handoff to ${handoff}.`,
 			];

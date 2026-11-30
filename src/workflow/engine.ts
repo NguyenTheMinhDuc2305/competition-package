@@ -461,9 +461,13 @@ export class Engine {
 				} else this.#fixOrAbandon(step, `review failed: ${r.summary as string}${Array.isArray(r.issues) ? ` (${(r.issues as string[]).join("; ")})` : ""}`);
 				return;
 			case "submit": {
-				this.#done(step);
 				for (const p of (r.protected as string[] | undefined) ?? []) if (!s.protected.includes(p)) s.protected.push(p);
 				const status = r.status as string;
+				if (status === "needs_user") {
+					this.#waitUser(step, `submission access blocked: ${r.message as string} — then /run done ${step.key}; the submitter will check submission history and continue`);
+					return;
+				}
+				this.#done(step);
 				if (status === "scored") this.#finishRound(step, { lb: r.lb as number, rank: r.rank as number | undefined, top1: r.top1 as number | undefined, cv: i.cv as number | undefined });
 				else if (status === "submitted") {
 					const report = this.#add("report", step.round, { ...this.#carry(step), submitKey: step.key, key: i.key, cv: i.cv });

@@ -31,7 +31,7 @@ export const RESULT_SCHEMAS: Record<StepKind, string> = {
 	collect: `{"summary": string, "status": "ok" | "failed" (collection outcome ONLY, not training outcome), "downloadVerified"?: boolean (true only after verifying local outputs/logs against this run's handoff; cleanup.done is not verification), "localPath": string, "cv"?: number, "wandb"?: string, "usage"?: {"location": string, "gpuHours"?: number, "start"?: ISO, "end"?: ISO}, "cleanup": {"done": boolean, "remaining": string[]}}`,
 	cleanup: `{"summary": string, "done": boolean, "remaining": string[]}`,
 	review: `{"summary": string, "verdict": "pass" | "fail", "issues"?: string[]}`,
-	submit: `{"summary": string, "status": "scored" | "submitted" | "limit_reached" | "skipped", "lb"?: number, "rank"?: number, "top1"?: number, "check"?: CHECK, "checkEverySec"?: number, "resetAt"?: ISO date-time (for limit_reached), "protected"?: string[]}`,
+	submit: `{"summary": string, "status": "scored" | "submitted" | "limit_reached" | "skipped" | "needs_user", "message"?: string (required for needs_user: concrete access blocker and minimal user action), "lb"?: number, "rank"?: number, "top1"?: number, "check"?: CHECK, "checkEverySec"?: number, "resetAt"?: ISO date-time (for limit_reached), "protected"?: string[]}`,
 	report: `{"summary": string, "status": "scored" | "pending" | "failed", "lb"?: number, "rank"?: number, "top1"?: number, "cv"?: number}`,
 	discussions: `{"summary": string, "important": boolean, "handledRequests"?: string[] (ids like "q-003" posted or answered)}`,
 };
@@ -120,7 +120,8 @@ export function validateResult(kind: StepKind, v: R, input: R = {}): Validation 
 			const check = checkOf(v);
 			return need(v, [
 				summary,
-				[oneOf(status, ["scored", "submitted", "limit_reached", "skipped"] as const), "status must be scored, submitted, limit_reached or skipped"],
+				[oneOf(status, ["scored", "submitted", "limit_reached", "skipped", "needs_user"] as const), "status must be scored, submitted, limit_reached, skipped or needs_user"],
+				[status !== "needs_user" || isStr(v.message), "message is required for needs_user"],
 				[status !== "scored" || isNum(v.lb), "lb is required for scored"],
 				[status !== "limit_reached" || isIso(v.resetAt), "resetAt (ISO date-time) is required for limit_reached"],
 				[typeof check !== "string", typeof check === "string" ? check : ""],
