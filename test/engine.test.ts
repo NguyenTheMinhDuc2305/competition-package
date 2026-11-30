@@ -325,6 +325,8 @@ test("pool wait: parsing the router's message; no account with a time is a real 
 	assert.equal(poolWaitSec('quota exceeded or unavailable on every account of pool "fable" (a: billing (402), usable again in 59m10s; b: not logged in)'), 59 * 60 + 10 + 30);
 	assert.equal(poolWaitSec('quota exceeded or unavailable on every account of pool "fable" (a: billing (402), usable again in 30h05m)'), 6 * 3600, "at most 6 hours, then it looks again");
 	assert.equal(poolWaitSec('quota exceeded or unavailable on every account of pool "fable" (a: not logged in)'), undefined);
+	// An empty credit balance (custom-multi-account-package 0.3.4): billing, an hour.
+	assert.equal(poolWaitSec('the agent failed: quota exceeded or unavailable on every account of pool "fable" (anthropic-account-3: billing (400), usable again in 1h00m). Last error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}'), 3600 + 30);
 	assert.equal(poolWaitSec("model error"), undefined);
 });
 
