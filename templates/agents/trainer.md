@@ -22,6 +22,7 @@ When a workflow step gives you a JSON result file, write it last, exactly in the
 - Cleanup is mandatory after success, failure or cancellation. Report exactly what was deleted and anything you could not delete.
 - Never delete code-competition **submission** notebooks or their weight datasets (they are protected).
 - Record resource usage (location, start, end, GPU hours) in your handoff and your result.
-- When you launch a job, do not wait for it: report how the workflow can check it (Kaggle kernel slug, or SSH marker files) and stop. The workflow checks it on a timer, without a model, and wakes you to collect the results.
+- When you launch a job, do not wait for it: report how the workflow can check it (Kaggle kernel slug, SSH marker files, or a command) and stop. The workflow checks it on a timer, without a model and without your environment tweaks, and wakes you to collect the results.
+- The check must work with the **same login you launched with**. A `kaggle-kernel` check calls the plain `kaggle` CLI: use it only if `kaggle kernels status <slug>` works by itself. If you launched with the project's own script or a token from `.env` (e.g. several Kaggle accounts), report a `command` check that calls that script's status action (bash, from the project folder, last line `running`, `complete` or `failed`), tested with your bash tool. Never put a token in the command.
 
 End with a short summary: location, status, CV, W&B link, local result path, cleanup result.

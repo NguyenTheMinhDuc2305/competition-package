@@ -19,7 +19,7 @@ import { type ExtensionAPI, type ExtensionContext, getAgentDir, getShellConfig, 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { hasEarlierWork, scanProject } from "../src/adopt.ts";
-import { type CheckShell, defaultExec } from "../src/engine/checkers.ts";
+import { type CheckShell, defaultExec, parseCheck } from "../src/engine/checkers.ts";
 import { HEARTBEAT_MS } from "../src/engine/store.ts";
 import { type AgentRun, Engine } from "../src/workflow/engine.ts";
 import { clock, type LiveView, renderLive, STEP_TITLES } from "../src/workflow/live.ts";
@@ -287,14 +287,14 @@ export function registerWorkflow(pi: ExtensionAPI) {
 
 	// ---- commands --------------------------------------------------------------------------------------
 
-	const RUN_SUBS = ["start", "status", "done", "retry", "stop", "resume"];
+	const RUN_SUBS = ["start", "status", "done", "retry", "recheck", "stop", "resume"];
 
 	pi.registerCommand("run", {
-		description: "Competition workflow: /run start <url|name> | status | done <step> | retry <step> | stop [--now] | resume",
+		description: "Competition workflow: /run start <url|name> | status | done <step> | retry <step> | recheck <step> [check JSON] | stop [--now] | resume",
 		getArgumentCompletions: (prefix) => {
 			const words = prefix.split(/\s+/);
 			if (words.length <= 1) return RUN_SUBS.filter((s) => s.startsWith(words[0] ?? "")).map((s) => ({ value: s, label: s }));
-			if ((words[0] === "done" || words[0] === "retry") && words.length === 2 && engine?.state) {
+			if ((words[0] === "done" || words[0] === "retry" || words[0] === "recheck") && words.length === 2 && engine?.state) {
 				const keys = engine.state.steps.filter((s) => s.status !== "done").map((s) => s.key);
 				return keys.filter((k) => k.startsWith(words[1]!)).map((k) => ({ value: `${words[0]} ${k}`, label: k }));
 			}
@@ -305,6 +305,30 @@ export function registerWorkflow(pi: ExtensionAPI) {
 			const [sub = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
 			try {
 				switch (sub) {
+					case "recheck": {
+						if (!rest[0]) return say(ctx, `${PREFIX}: usage: /run recheck <step> [check JSON, e.g. '{"kind":"command","command":"…"}']`, "warning");
+						// The check is the text after the step key (it may contain spaces), with optional quotes.
+						const rawCheck = args.trim().slice(args.trim().indexOf(rest[0]) + rest[0].length).trim().replace(/^'(.*)'$/s, "$1");
+						let check;
+						if (rawCheck) {
+							let parsed: unknown;
+							try {
+								parsed = JSON.parse(rawCheck);
+							} catch {
+								return say(ctx, `${PREFIX}: the check must be JSON, e.g. '{"kind":"command","command":"python -m tool status"}'`, "warning");
+							}
+							const spec = parseCheck(parsed);
+							if (typeof spec === "string") return say(ctx, `${PREFIX}: ${spec}`, "warning");
+							check = spec;
+						}
+						say(ctx, `${PREFIX}: ${e.recheck(rest[0], check)}`);
+						await e.tick();
+						const w = e.step(rest[0])?.wait;
+						if (w?.lastCheck) say(ctx, `${PREFIX}: ${rest[0]}: ${w.lastCheck.outcome}${w.lastCheck.detail ? ` (${w.lastCheck.detail.replace(/\s+/g, " ").slice(0, 160)})` : ""}`, w.lastCheck.outcome === "unknown" ? "warning" : "info");
+						if (e.state?.autoloop) await continueLoop(ctx);
+						else schedule();
+						return;
+					}
 					case "start": {
 						const parsed = parseStartArgs(rest.join(" "));
 						if ("error" in parsed) return say(ctx, `${PREFIX}: ${parsed.error}`, "warning");
@@ -341,7 +365,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
 					case "resume":
 						return autoloop(ctx, true, "resumed");
 					default:
-						return say(ctx, `${PREFIX}: unknown /run ${sub}. Use: /run start | status | done <step> | retry <step> | stop [--now] | resume`, "warning");
+						return say(ctx, `${PREFIX}: unknown /run ${sub}. Use: /run start | status | done <step> | retry <step> | recheck <step> [check] | stop [--now] | resume`, "warning");
 				}
 			} catch (error) {
 				say(ctx, `${PREFIX}: ${errorText(error)}`, "error");

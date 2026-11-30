@@ -596,6 +596,48 @@ test("checker errors are retried, then the user is asked; the deadline stops the
 	}
 });
 
+test("a Kaggle check without a login asks the user with the fix; /run recheck with a project command resumes watching without rerunning anything", async () => {
+	let loggedIn = false;
+	const calls: string[] = [];
+	const exec: ExecRunner = async (command, args) => {
+		calls.push([command, ...args].join(" "));
+		if (command === "kaggle" && !loggedIn) return { code: 1, stdout: "", stderr: "Authentication required to call the Kaggle API.\nRecommended: kaggle auth login" };
+		return { code: 0, stdout: "KernelWorkerStatus.RUNNING\nrunning\n", stderr: "" };
+	};
+	const h = harness(happy, exec);
+	try {
+		mkdirSync(join(h.dir, ".pi", "competition"), { recursive: true });
+		writeFileSync(join(h.dir, ".pi", "competition", "workflow.json"), JSON.stringify({ maxCheckErrors: 1, debateTurns: 1 }));
+		await toTrain(h);
+		h.advance(601_000);
+		await h.engine.runOne();
+		h.advance(121_000);
+		await h.engine.runOne();
+		const train = h.engine.step("r1.train")!;
+		assert.equal(train.status, "waiting_user");
+		assert.match(train.userAction!, /no login in Pi's environment.*\/run recheck r1\.train .*kind.*command.*Only when the job has really finished: \/run done r1\.train/s);
+		const agentCalls = h.tasks.length;
+
+		// Watch it again with the project's own status command.
+		assert.match(h.engine.recheck("r1.train", { kind: "command", command: "python -m tool status" }), /watching again with .*python -m tool status.*first check now/);
+		await h.engine.tick();
+		const again = h.engine.step("r1.train")!;
+		assert.equal(again.status, "sleeping");
+		assert.equal(again.wait!.checkErrors, 0);
+		assert.equal(again.wait!.lastCheck!.outcome, "running");
+		assert.deepEqual(again.wait!.check, { kind: "command", command: "python -m tool status" });
+		assert.equal(h.tasks.length, agentCalls, "no agent ran again");
+		assert.ok(!h.keys().some((k) => k.startsWith("r1.collect")), "training is not treated as finished");
+
+		// Or keep the same check once the CLI is logged in.
+		h.engine.recheck("r1.train");
+		assert.equal(h.engine.step("r1.train")!.wait!.check.kind, "command", "recheck without a check keeps the current one");
+		assert.throws(() => h.engine.recheck("r1.review"), /no step|only a waiting step/);
+	} finally {
+		h.cleanup();
+	}
+});
+
 test("one Pi process drives a run: another live process is refused; a dead one is taken over", async () => {
 	const h = harness(happy);
 	try {

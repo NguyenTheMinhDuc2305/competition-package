@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.12]
+
+- `/run recheck <step> [check JSON]`: watch a waiting job (training, submission) again after its checks failed: error count reset, first check at once, optionally with a new check. The agent and the job do not run again, and the training is not treated as finished (unlike `/run done`).
+- When checks keep failing on a job, the message says to fix the check and `/run recheck`, and to `/run done` only when the job really finished; a Kaggle login error explains the likely cause (the plain CLI has no login, e.g. tokens kept in the project's .env) and the fix.
+- The trainer must report a check that works with the login it launched with: `kaggle-kernel` only if the plain `kaggle` CLI works by itself; otherwise a `command` check through the project's own script or token.
+
 ## [0.3.11]
 
 - Fixed: a training step that was only waiting to run its agent again (retry after a failed attempt, or a busy agent since 0.3.10) was treated as a finished training when the wait ended: the step was marked done ("training finished … collecting the results") although nothing had been launched, and a collect step started. Only a wait for the launched job (kernel, SSH marker, command check) can end a training now; the other waits run the trainer again.

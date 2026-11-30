@@ -160,6 +160,7 @@ Each agent's full session is in the file `/agents` lists; open it with `pi --ses
 | `/autoloop [on\|off]` | Run steps by itself until something must wait or needs you |
 | `/run done <step>` | You did what a waiting step asked |
 | `/run retry <step>` | Run a step's agent again (its earlier result is set aside) |
+| `/run recheck <step> [check]` | Watch a waiting job (training, submission) again: errors reset, first check now; nothing runs again. Optional new check as JSON, e.g. `'{"kind":"command","command":"bash .pi/competition/check.sh"}'` |
 | `/run stop [--now]` | Stop (`--now` also stops the agent working now) |
 | `/run resume` | Continue a stopped workflow (turns autoloop on) |
 
@@ -277,6 +278,7 @@ Existing projects: after updating/reloading the extension, use `/init --force` t
 | `agent "…" is already running (process N)` after a `/reload`, or `This extension ctx is stale …` | Before 0.3.10 (competition) and 0.4.2 (subagents), reloading while an agent ran left it running on the old extension. Update both, then close that Pi window and open it again (a reload is not enough to free a lock the old version left). A step whose agent had finished is picked up from its result; otherwise it runs again |
 | A training was "finished" and collected although nothing was launched (`rN.train` done right after a failed attempt) | A bug before 0.3.11 (a wait to run the trainer again counted as the end of the training). Update; the workflow repairs itself on its next run: the collect step is dropped and the training step runs again |
 | An agent waits `busy with another run of its session` | Another run of the same agent (another window, or a run still finishing) holds its session; the step waits and is not counted as a failure |
+| `could not check … Authentication required to call the Kaggle API` | The plain `kaggle` CLI has no login in Pi's environment (no `~/.kaggle/kaggle.json` or `KAGGLE_API_TOKEN`), e.g. because the project keeps its tokens in `.env` for its own scripts. The job keeps running: **do not `/run done` or `/run retry`**. Write a small script that checks it the way it was launched (last line `running`, `complete` or `failed`) and `/run recheck <step> '{"kind":"command","command":"bash .pi/competition/check.sh"}'`, or log the CLI in and `/run recheck <step>`. From 0.3.11 the trainer is told to report such a check itself |
 | Autoloop restarted by itself when you opened Pi | That is intended; `/autoloop off` to stop it |
 
 ## Limits

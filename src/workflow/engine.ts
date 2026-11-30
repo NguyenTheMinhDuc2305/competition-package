@@ -718,7 +718,19 @@ export class Engine {
 		if (outcome.state === "unknown") {
 			wait.checkErrors = (wait.checkErrors ?? 0) + 1;
 			if (wait.checkErrors > this.config.maxCheckErrors) {
-				this.#waitUser(step, `could not check "${wait.reason}" ${wait.checkErrors} times (${outcome.detail}). Check it yourself, then /run done ${step.key} (or /run retry ${step.key})`);
+				const job = step.kind === "train" || step.kind === "submit" || step.kind === "report";
+				const kaggleLogin = /authentication required|kaggle auth login|401|unauthorized/i.test(outcome.detail);
+				const hint = kaggleLogin
+					? " The Kaggle CLI has no login in Pi's environment (a project may keep its tokens in .env for its own scripts): /run recheck " +
+						step.key +
+						` '{"kind":"command","command":"<the project's status command printing running|complete|failed>"}', or log the CLI in (kaggle.json or KAGGLE_API_TOKEN) and /run recheck ${step.key}.`
+					: "";
+				this.#waitUser(
+					step,
+					job
+						? `could not check "${wait.reason}" ${wait.checkErrors} times (${outcome.detail}).${hint} Once the check works: /run recheck ${step.key} (keeps waiting, nothing is rerun). Only when the job has really finished: /run done ${step.key}`
+						: `could not check "${wait.reason}" ${wait.checkErrors} times (${outcome.detail}). Check it yourself, then /run done ${step.key} (or /run retry ${step.key})`,
+				);
 				return;
 			}
 		} else wait.checkErrors = 0;
@@ -766,6 +778,32 @@ export class Engine {
 		}
 		this.store.save(s, "user-done", { step: key });
 		return `${key}: continuing`;
+	}
+
+	/**
+	 * Watch a waiting job again (/run recheck): the step goes back to sleeping on its checker, with
+	 * the error count reset and the next check now. `check` replaces the checker (e.g. a command that
+	 * uses the project's own Kaggle token). Neither the agent nor the job runs again.
+	 */
+	recheck(key: string, check?: CheckSpec): string {
+		const s = this.state;
+		const step = this.step(key);
+		if (!s || !step) throw new Error(`no step ${key} (/run status lists them)`);
+		const previous = step.wait?.check ?? (step.result?.check as CheckSpec | undefined);
+		const next = check ?? previous;
+		if (step.status !== "waiting_user" && step.status !== "sleeping") throw new Error(`${key} is ${step.status}; only a waiting step can be checked again`);
+		if (!next || next.kind === "time" || next.kind === "agent") {
+			throw new Error(`${key} has no job check to run again; give one: /run recheck ${key} '{"kind":"command","command":"…"}'`);
+		}
+		this.lock();
+		const everySec = step.wait?.checkEverySec ?? (typeof step.result?.checkEverySec === "number" ? step.result.checkEverySec : this.config.defaultCheckEverySec);
+		const deadline = step.wait?.deadline ?? (typeof step.result?.deadline === "string" ? step.result.deadline : undefined);
+		const reason = step.wait?.reason ?? (step.kind === "train" ? `training on ${String(step.result?.location ?? "remote")}` : `waiting for ${step.key}`);
+		if (check && step.result) step.result = { ...step.result, check };
+		delete step.userAction;
+		this.#sleep(step, reason, next, everySec, this.#iso(), deadline);
+		this.store.save(s, "recheck", { step: key, check: next });
+		return `${key}: watching again${check ? ` with ${JSON.stringify(check)}` : ""}; first check now`;
 	}
 
 	/** Run a step's agent again (its earlier result is set aside). */
