@@ -15,11 +15,11 @@
  * uses a timer inside Pi: nothing runs while Pi is closed; when it starts again, overdue checks run
  * at once.
  */
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, getAgentDir, getShellConfig, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { hasEarlierWork, scanProject } from "../src/adopt.ts";
-import { defaultExec } from "../src/engine/checkers.ts";
+import { type CheckShell, defaultExec } from "../src/engine/checkers.ts";
 import { HEARTBEAT_MS } from "../src/engine/store.ts";
 import { type AgentRun, Engine } from "../src/workflow/engine.ts";
 import { clock, type LiveView, renderLive, STEP_TITLES } from "../src/workflow/live.ts";
@@ -133,10 +133,31 @@ export function registerWorkflow(pi: ExtensionAPI) {
 			});
 		});
 
+	/**
+	 * The bash Pi's bash tool uses (settings `shellPath`, else Git Bash on Windows): `command` checks run
+	 * in it, so they behave as when the agent tried them. Resolved once per engine.
+	 */
+	const bashFor = (ctx: ExtensionContext): (() => CheckShell | undefined) => {
+		let resolved: { shell?: CheckShell } | undefined;
+		return () => {
+			if (!resolved) {
+				try {
+					const custom = SettingsManager.create(ctx.cwd, getAgentDir(), { projectTrusted: ctx.isProjectTrusted() }).getShellPath();
+					const config = getShellConfig(custom);
+					// Only bash that takes the command as an argument (-c); the legacy WSL launcher reads stdin.
+					resolved = config.commandTransport === "stdin" ? {} : { shell: { shell: config.shell, args: config.args } };
+				} catch {
+					resolved = {}; // no bash: the platform shell, as before
+				}
+			}
+			return resolved.shell;
+		};
+	};
+
 	const getEngine = (ctx: ExtensionContext): Engine => {
 		ctxRef = ctx;
 		if (!engine || engine.store.projectDir !== ctx.cwd) {
-			engine = new Engine({ projectDir: ctx.cwd, runAgent, exec: defaultExec, log: (m, level) => say(ctxRef, m, level) });
+			engine = new Engine({ projectDir: ctx.cwd, runAgent, exec: defaultExec, checkShell: bashFor(ctx), log: (m, level) => say(ctxRef, m, level) });
 		}
 		return engine;
 	};

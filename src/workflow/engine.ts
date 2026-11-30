@@ -15,7 +15,7 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
-import { type CheckOutcome, type ExecRunner, parseCsv, runCheck } from "../engine/checkers.ts";
+import { type CheckOutcome, type CheckShell, type ExecRunner, parseCsv, runCheck } from "../engine/checkers.ts";
 import { readJson, RunStore, WORKFLOW_VERSION, writeFileAtomic } from "../engine/store.ts";
 import type { CheckSpec, Competition, RunState, Step, StepKind } from "../engine/types.ts";
 import { loadConfig, type WorkflowConfig, writeDefaultConfig } from "./config.ts";
@@ -38,6 +38,8 @@ export interface EngineDeps {
 	projectDir: string;
 	runAgent: AgentRunner;
 	exec: ExecRunner;
+	/** Bash for `command` checks (Pi's bash); undefined = the platform shell. */
+	checkShell?: () => CheckShell | undefined;
 	now?: () => Date;
 	log?: Log;
 	pid?: number;
@@ -603,7 +605,7 @@ export class Engine {
 
 		for (const step of s.steps) {
 			if (step.status !== "sleeping" || !step.wait || Date.parse(step.wait.nextCheckAt) > now) continue;
-			const outcome = await runCheck(step.wait.check, this.#deps.exec);
+			const outcome = await runCheck(step.wait.check, this.#deps.exec, { shell: this.#deps.checkShell?.(), cwd: this.#deps.projectDir });
 			this.#onCheck(step, outcome);
 			changed = true;
 		}

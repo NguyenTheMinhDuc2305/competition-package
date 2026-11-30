@@ -239,7 +239,7 @@ The submitter submits by itself within the daily limit. Each submission has an i
 
 ### Waiting
 
-Waiting never costs model calls: a sleeping step has a checker (Kaggle kernel status, Kaggle submission score, SSH marker files, a command, or a time) run on a timer **inside Pi**. While your own chat turn runs, agents are not started; the timer looks again shortly.
+Waiting never costs model calls: a sleeping step has a checker (Kaggle kernel status, Kaggle submission score, SSH marker files, a command, or a time) run on a timer **inside Pi**. A command check runs in the same bash as Pi's `bash` tool (`shellPath` in settings, else Git Bash on Windows), from the project folder, so it behaves as when the agent tried it. While your own chat turn runs, agents are not started; the timer looks again shortly.
 
 ## Settings
 
@@ -273,6 +273,7 @@ Existing projects: after updating/reloading the extension, use `/init --force` t
 | Agents fail to reach MinIO / GitHub / W&B | The credentials are not in Pi's environment: set them, then start Pi from that window |
 | Commands behave strangely in Git Bash (`pi -p "/step"`) | Git Bash rewrites arguments starting with `/`. Use PowerShell, or type `//step` |
 | `could not check (Connection closed by … port …)` on an SSH training | The server dropped the connection. Each check already tries 3 times and the next check comes after 2, 4, 8 … minutes; after `maxCheckErrors` failed checks it asks you. If it is constant, check `ssh <host> echo ok` from PowerShell and the server's sshd limits |
+| `could not check (unexpected output (exit 1): <3>WSL … execvpe(/bin/bash) failed …)` | Before 0.3.9, command checks ran through `cmd.exe`, where `bash` is WSL's launcher in System32. Update (`pi update`), close the Pi window running the workflow and open it again in the repository: the overdue check runs at once in Git Bash and the count of failed checks resets. Do **not** `/run retry` a waiting training step (that runs the trainer again); if it already asks for you, `/run done` only after the job really finished |
 | Autoloop restarted by itself when you opened Pi | That is intended; `/autoloop off` to stop it |
 
 ## Limits

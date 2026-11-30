@@ -33,6 +33,17 @@ test("checkers: Kaggle kernel status, Kaggle submissions by key, SSH marker file
 	assert.equal((await runCheck({ kind: "time" }, fixed(""))).state, "complete");
 });
 
+test("command checks run in Pi's bash (not cmd.exe), from the project folder", async () => {
+	const calls: Array<{ command: string; args: readonly string[]; options?: { shell?: boolean; cwd?: string } }> = [];
+	const exec: ExecRunner = async (command, args, options) => (calls.push({ command, args, options }), { code: 0, stdout: "running\n", stderr: "" });
+	const bash = { shell: "C:\\Program Files\\Git\\bin\\bash.exe", args: ["-c"] };
+	assert.equal((await runCheck({ kind: "command", command: "bash .pi/competition/check.sh" }, exec, { shell: bash, cwd: "F:/proj" })).state, "running");
+	assert.deepEqual(calls[0], { command: bash.shell, args: ["-c", "bash .pi/competition/check.sh"], options: { cwd: "F:/proj" } });
+	// No bash known: the platform shell, as before.
+	await runCheck({ kind: "command", command: "echo running" }, exec, { cwd: "F:/proj" });
+	assert.deepEqual(calls[1], { command: "echo running", args: [], options: { shell: true, cwd: "F:/proj" } });
+});
+
 test("SSH checks retry dropped connections within one check", async () => {
 	setSshRetryMs(1);
 	let calls = 0;

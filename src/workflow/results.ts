@@ -36,7 +36,7 @@ export const RESULT_SCHEMAS: Record<StepKind, string> = {
 	discussions: `{"summary": string, "important": boolean, "handledRequests"?: string[] (ids like "q-003" posted or answered)}`,
 };
 
-export const CHECK_HELP = `CHECK is one of {"kind":"kaggle-kernel","slug":"user/kernel"}, {"kind":"kaggle-submission","competition":"slug","key":"<idempotency key in the description>"}, {"kind":"ssh-file","host":"user@host","done":"/abs/path/DONE","failed":"/abs/path/FAILED"}, {"kind":"command","command":"prints running|complete|failed on its last line"}, {"kind":"agent"} (you are woken to check yourself), {"kind":"time"}`;
+export const CHECK_HELP = `CHECK is one of {"kind":"kaggle-kernel","slug":"user/kernel"}, {"kind":"kaggle-submission","competition":"slug","key":"<idempotency key in the description>"}, {"kind":"ssh-file","host":"user@host","done":"/abs/path/DONE","failed":"/abs/path/FAILED"}, {"kind":"command","command":"a bash command, run from the project folder like your bash tool (Git Bash on Windows), that prints running|complete|failed on its last line"}, {"kind":"agent"} (you are woken to check yourself), {"kind":"time"}`;
 
 function need(v: R, checks: [boolean, string][]): Validation {
 	const failed = checks.filter(([ok]) => !ok).map(([, msg]) => msg);
