@@ -66,6 +66,8 @@ export class RunStore {
 	#now: () => number;
 	#alive: (pid: number) => boolean;
 	#pid: number;
+	/** Closed (its engine was disposed on reload or exit): nothing is written any more. */
+	#closed = false;
 
 	constructor(projectDir: string, options: { now?: () => number; isAlive?: (pid: number) => boolean; pid?: number } = {}) {
 		this.projectDir = projectDir;
@@ -90,14 +92,24 @@ export class RunStore {
 		return readJson<RunState>(this.statePath);
 	}
 
+	/** Stop writing for good: a disposed engine must not overwrite what its successor saves. */
+	close(): void {
+		this.#closed = true;
+	}
+	get closed(): boolean {
+		return this.#closed;
+	}
+
 	/** Save the whole state and journal what changed. */
 	save(state: RunState, event: string, detail?: Record<string, unknown>): void {
+		if (this.#closed) return;
 		state.updatedAt = new Date(this.#now()).toISOString();
 		this.journal(event, detail);
 		writeFileAtomic(this.statePath, `${JSON.stringify(state, null, 2)}\n`);
 	}
 
 	journal(event: string, detail?: Record<string, unknown>): void {
+		if (this.#closed) return;
 		mkdirSync(this.dir, { recursive: true });
 		appendFileSync(this.path("journal.jsonl"), `${JSON.stringify({ at: new Date(this.#now()).toISOString(), pid: this.#pid, event, ...detail })}\n`);
 	}
@@ -122,6 +134,7 @@ export class RunStore {
 
 	/** Move a result aside so a re-run cannot accept it (explicit /run retry). */
 	staleResult(step: Step): void {
+		if (this.#closed) return;
 		const path = this.resultPath(step);
 		if (existsSync(path)) renameSync(path, `${path}.${this.#now()}.stale`);
 	}

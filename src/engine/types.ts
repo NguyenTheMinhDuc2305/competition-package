@@ -68,6 +68,11 @@ export interface Step {
 	wait?: WaitInfo;
 	/** For waiting_user: what the user must do. */
 	userAction?: string;
+	/**
+	 * The agent was busy with another run of its session (its lock was held) when this step tried to
+	 * start: not a failed attempt. That run may write this step's result, so it is accepted next time.
+	 */
+	agentBusy?: boolean;
 }
 
 export interface Competition {

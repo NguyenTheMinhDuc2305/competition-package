@@ -65,6 +65,10 @@ export const AGENT_OF: Record<StepKind, string> = {
 
 const OPEN: ReadonlySet<Step["status"]> = new Set(["pending", "running", "sleeping", "waiting_user"]);
 const RETRY_BASE_SEC = 60;
+/** Wait before trying again when the agent is busy with another run of its session. */
+export const AGENT_BUSY_RECHECK_SEC = 120;
+/** The subagent package's error when an agent's session is locked by another run. */
+const AGENT_BUSY = /is already running \(process \d+\)/;
 const REPORT_CHECK_SEC = 300;
 const UNKNOWN_RECHECK_SEC = 120;
 
@@ -74,6 +78,7 @@ export class Engine {
 	#deps: EngineDeps;
 	#busy: Step | undefined;
 	#abort: AbortController | undefined;
+	#disposed = false;
 
 	constructor(deps: EngineDeps) {
 		this.#deps = deps;
@@ -96,6 +101,22 @@ export class Engine {
 	}
 	get busy(): Step | undefined {
 		return this.#busy;
+	}
+
+	/**
+	 * Stop for good (Pi is reloading or closing): stop the agent working now, run nothing more and
+	 * never write the run again, so this engine cannot race the one that replaces it. A step that
+	 * was running stays "running" in state.json: the next engine resumes it (and accepts its result
+	 * if the agent had written a valid one).
+	 */
+	dispose(): void {
+		if (this.#disposed) return;
+		this.#disposed = true;
+		this.store.close();
+		this.#abort?.abort();
+	}
+	get disposed(): boolean {
+		return this.#disposed;
 	}
 
 	reload(): RunState | undefined {
@@ -188,7 +209,8 @@ export class Engine {
 
 	/** Re-queue a step to run its agent again (its old result can no longer be accepted). */
 	#requeue(step: Step) {
-		this.store.staleResult(step);
+		// After a busy agent, the other run may have written this step's result: keep it (see #runStep).
+		if (!step.agentBusy) this.store.staleResult(step);
 		step.status = "pending";
 		delete step.wait;
 		delete step.userAction;
@@ -206,7 +228,7 @@ export class Engine {
 
 	nextRunnable(): Step | undefined {
 		const s = this.state;
-		if (!s || s.status !== "active" || this.#busy) return undefined;
+		if (!s || s.status !== "active" || this.#busy || this.#disposed) return undefined;
 		return (
 			s.steps.find((x) => x.status === "running") ?? // interrupted by a crash or close
 			s.steps.find((x) => x.status === "pending" && x.kind === "discussions") ??
@@ -216,6 +238,7 @@ export class Engine {
 
 	/** Run one runnable step. Returns it, or undefined when nothing can run now. */
 	async runOne(): Promise<Step | undefined> {
+		if (this.#disposed) return undefined;
 		this.reload();
 		if (!this.state) throw new Error("no workflow in this repository: /run start <competition url>");
 		this.lock();
@@ -230,6 +253,7 @@ export class Engine {
 	async loop(options: { whileAutoloop: boolean } = { whileAutoloop: true }): Promise<number> {
 		let ran = 0;
 		for (;;) {
+			if (this.#disposed) break;
 			this.reload();
 			if (!this.state || this.state.status !== "active" || (options.whileAutoloop && !this.state.autoloop)) break;
 			const step = await this.runOne();
@@ -248,17 +272,22 @@ export class Engine {
 	async #runStep(step: Step): Promise<void> {
 		const s = this.state!;
 		const interrupted = step.status === "running";
-		if (interrupted) {
-			// Crash after the agent wrote a valid result: accept it without running the agent again.
+		if (interrupted || step.agentBusy) {
+			// Crash after the agent wrote a valid result, or the run that kept the agent busy wrote it:
+			// accept it without running the agent again.
 			const got = this.store.readResult(step);
 			const valid = got.value ? validateResult(step.kind, got.value, step.input) : undefined;
 			if (valid?.ok) {
+				delete step.agentBusy;
+				delete step.error;
 				this.store.journal("recovered", { step: step.key });
 				this.#complete(step, valid.value);
+				this.#announce(step);
 				this.store.save(s, "done", { step: step.key, recovered: true });
 				return;
 			}
 		}
+		delete step.agentBusy;
 		this.store.staleResult(step);
 		step.status = "running";
 		step.startedAt = this.#iso();
@@ -291,7 +320,18 @@ export class Engine {
 				this.#log(`competition: ${step.key} stopped; it runs again on /step or /run resume`, "warning");
 			}
 		}
+		if (this.#disposed) return; // Pi reloaded or closed: the next engine resumes this step
 		if (step.status !== "running") return; // aborted
+
+		// The agent's session was locked by another run (another window, or a run that outlived a
+		// reload): not this step's failure. Wait for it; its result may be this step's (see above).
+		if (run.status === "failed" && AGENT_BUSY.test(run.error ?? "")) {
+			step.agentBusy = true;
+			this.#sleep(step, `${step.agent} is busy with another run of its session`, { kind: "time" }, AGENT_BUSY_RECHECK_SEC);
+			this.#log(`competition: ${step.key}: ${run.error}; trying again in ${AGENT_BUSY_RECHECK_SEC}s (not counted as a failure)`, "warning");
+			this.store.save(s, "agent-busy", { step: step.key, error: run.error });
+			return;
+		}
 
 		const got = this.store.readResult(step);
 		let problem: string | undefined;
@@ -593,7 +633,7 @@ export class Engine {
 	/** Wake due sleeping steps (checkers), schedule discussions, enforce the deadline. */
 	async tick(): Promise<void> {
 		const s = this.state;
-		if (!s || s.status !== "active") return;
+		if (!s || s.status !== "active" || this.#disposed) return;
 		const now = this.#now().getTime();
 		let changed = false;
 
@@ -703,6 +743,7 @@ export class Engine {
 		this.lock();
 		step.retries = 0;
 		delete step.error;
+		delete step.agentBusy; // an explicit retry starts the agent afresh
 		this.#requeue(step);
 		this.store.save(s, "retry", { step: key });
 		return `${key}: will run again`;

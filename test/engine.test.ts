@@ -7,7 +7,7 @@ import type { ExecRunner } from "../src/engine/checkers.ts";
 import type { Step } from "../src/engine/types.ts";
 import { type AgentRun, Engine } from "../src/workflow/engine.ts";
 
-type Script = (step: { key: string; kind: string; task: string }) => Record<string, unknown> | "nothing" | "throw";
+type Script = (step: { key: string; kind: string; task: string }) => Record<string, unknown> | "nothing" | "throw" | "busy";
 
 /** A project, a fake clock, fake commands and fake agents that answer by step kind. */
 function harness(scripts: Partial<Record<string, Script>>, exec: ExecRunner = async () => ({ code: 0, stdout: "", stderr: "" })) {
@@ -24,6 +24,7 @@ function harness(scripts: Partial<Record<string, Script>>, exec: ExecRunner = as
 		const script = scripts[step.kind];
 		const out = script ? script({ key, kind: step.kind, task }) : { summary: `${step.kind} ok` };
 		if (out === "throw") return { status: "failed", output: "", error: "model error" };
+		if (out === "busy") return { status: "failed", output: "", error: `the agent failed: agent "${agent}" is already running (process 999); wait for it to finish` };
 		if (out !== "nothing") {
 			mkdirSync(join(dir, ".pi", "competition", "results"), { recursive: true });
 			writeFileSync(join(dir, resultPath[1]!), JSON.stringify(out));
@@ -183,6 +184,73 @@ test("a missing or invalid result is retried with backoff and the problem; then 
 		h.engine.retry("r0.scout");
 		await h.engine.runOne();
 		assert.equal(h.engine.step("r0.scout")!.status, "done");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("a busy agent (its session locked by another run) is not a failure: the step waits and accepts the result that run wrote", async () => {
+	const answers: ReturnType<Script>[] = ["busy", "busy", "busy", "busy"];
+	const h = harness({ ...happy, scout: () => answers.shift() ?? SCOUT });
+	try {
+		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
+		for (let i = 0; i < 4; i++) {
+			await h.engine.runOne();
+			const step = h.engine.step("r0.scout")!;
+			assert.equal(step.status, "sleeping");
+			assert.equal(step.retries, 0, "busy is never counted as a failed attempt");
+			assert.equal(step.agentBusy, true);
+			h.advance(121_000);
+		}
+		assert.ok(h.logs.some((l) => /r0\.scout: .*already running .*not counted as a failure/.test(l)));
+		// The run that kept the scout busy finishes and writes this step's result.
+		writeFileSync(join(h.dir, ".pi", "competition", "results", "r0.scout.json"), JSON.stringify(SCOUT));
+		const calls = h.tasks.length;
+		await h.engine.runOne();
+		assert.equal(h.engine.step("r0.scout")!.status, "done");
+		assert.equal(h.tasks.length, calls, "accepted without running the agent again");
+		assert.equal(h.engine.step("r0.scout")!.agentBusy, undefined);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("dispose (Pi reloads or exits): the running agent is stopped, nothing more is written, the next engine resumes the step", async () => {
+	const h = harness(happy);
+	try {
+		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
+		let signalSeen: AbortSignal | undefined;
+		let started!: () => void;
+		const running = new Promise<void>((r) => (started = r));
+		const slow = new Engine({
+			projectDir: h.dir,
+			pid: 4242,
+			isAlive: () => true,
+			exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+			runAgent: (_agent, _task, signal) =>
+				new Promise<AgentRun>((resolve) => {
+					signalSeen = signal;
+					signal?.addEventListener("abort", () => resolve({ status: "aborted", output: "" }));
+					started();
+				}),
+		});
+		const run = slow.runOne();
+		await running;
+		const journal = () => readFileSync(join(h.dir, ".pi", "competition", "journal.jsonl"), "utf8").trim().split("\n").length;
+		const before = journal();
+		slow.dispose();
+		await run;
+		assert.equal(signalSeen?.aborted, true, "the agent was stopped");
+		assert.equal(journal(), before, "a disposed engine writes nothing");
+		assert.equal(await slow.runOne(), undefined);
+		await slow.tick();
+		assert.equal(journal(), before);
+		// The next engine (the reloaded extension) resumes the step as interrupted.
+		const next = h.reopen();
+		assert.equal(next.step("r0.scout")!.status, "running");
+		await next.runOne();
+		assert.match(h.tasks.at(-1)!.task, /This step was interrupted before/);
+		assert.equal(next.step("r0.scout")!.status, "done");
 	} finally {
 		h.cleanup();
 	}

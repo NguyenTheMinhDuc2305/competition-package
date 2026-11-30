@@ -278,6 +278,11 @@ export function registerWorkflow(pi: ExtensionAPI) {
 		timer = heartbeat = undefined;
 		// A step running now stays "running" in state.json and runs again next time (durable).
 		engine?.store.release();
+		// Reload or exit: stop this engine and its agent for good. Otherwise the running agent outlives
+		// the reload, keeps its session locked, and this engine carries on with a stale ctx, racing
+		// the engine of the reloaded extension on state.json.
+		engine?.dispose();
+		engine = undefined;
 	});
 
 	// ---- commands --------------------------------------------------------------------------------------

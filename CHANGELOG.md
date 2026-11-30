@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.10]
+
+- Fixed: `/reload` while a step's agent was running left the old engine alive. It kept the agent running, then carried on with a stale ctx (`This extension ctx is stale …`) and wrote `state.json` alongside the reloaded engine, which meanwhile retried the step and failed on the agent's lock (`agent "solver" is already running (process N)`) until the step needed the user. Now reloading or closing Pi disposes the engine: its agent is stopped, it runs and writes nothing more, and the step stays `running` so the reloaded engine resumes it (accepting its result when the agent had written a valid one).
+- An agent that is busy with another run of its session is no longer a failed attempt: the step waits (2 minutes, not counted against `maxStepRetries`) and keeps the result that run writes, accepting it without running the agent again. `/run retry` still starts afresh.
+- Tests: a busy agent; dispose on reload.
+
 ## [0.3.8]
 
 - Submitter explicitly owns autonomous submission via BrowserMCP or supported platform API/CLI, verifies platform acceptance, and checks history before retrying or switching channels. Solver/planner prepare and hand off artifacts instead of asking the user to upload them.
