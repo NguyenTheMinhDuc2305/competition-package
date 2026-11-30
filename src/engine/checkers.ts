@@ -3,7 +3,7 @@
  * The command runner is injected (tests use a fake). No Pi imports.
  */
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import type { CheckSpec } from "./types.ts";
@@ -30,15 +30,38 @@ export interface CheckShell {
 	args: readonly string[];
 }
 
+/** Arguments that mean the same to cmd.exe as to a program started directly (no quoting needed). */
+const PLAIN_ARG = /^[\w@%+=:,./-]+$/;
+
 export const defaultExec: ExecRunner = (command, args, options = {}) =>
 	new Promise((resolve) => {
-		execFile(command, [...args], { timeout: options.timeoutMs ?? 60_000, shell: options.shell ?? false, cwd: options.cwd, env: options.env, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
-			const code = error ? (typeof (error as { code?: unknown }).code === "number" ? ((error as { code: number }).code) : 1) : 0;
+		let file = command;
+		let argv = [...args];
+		let verbatim = false;
+		// Windows starts .cmd/.bat launchers (pyenv, npm-style shims) only through cmd.exe: Node refuses
+		// them otherwise (spawn EINVAL). Only with arguments cmd.exe cannot read differently.
+		if (process.platform === "win32" && !options.shell && /\.(cmd|bat)$/i.test(command)) {
+			if (/"/.test(command) || argv.some((a) => !PLAIN_ARG.test(a))) {
+				resolve({ code: 1, stdout: "", stderr: `${command}: these arguments cannot be passed to a .cmd/.bat launcher; set KAGGLE_CLI to the .exe, or use a command check` });
+				return;
+			}
+			file = process.env.ComSpec ?? "cmd.exe";
+			argv = ["/d", "/s", "/c", `""${command}" ${argv.join(" ")}"`];
+			verbatim = true;
+		}
+		const done = (error: (Error & { code?: unknown }) | null, stdout: unknown, stderr: unknown) => {
+			const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
 			const err = String(stderr ?? "");
 			// A command that could not start (not found, …) has no output: say why instead of a bare "exit 1".
-			const why = error && !err.trim() && !String(stdout ?? "").trim() ? ((error as NodeJS.ErrnoException).code === "ENOENT" ? `${command}: command not found` : error.message) : "";
+			const why = error && !err.trim() && !String(stdout ?? "").trim() ? (error.code === "ENOENT" ? `${command}: command not found` : error.message) : "";
 			resolve({ code, stdout: String(stdout ?? ""), stderr: err || why });
-		});
+		};
+		try {
+			execFile(file, argv, { timeout: options.timeoutMs ?? 60_000, shell: options.shell ?? false, cwd: options.cwd, env: options.env, windowsHide: true, windowsVerbatimArguments: verbatim, maxBuffer: 8 * 1024 * 1024 }, done);
+		} catch (error) {
+			// Some failures to start are thrown instead of reported (e.g. EINVAL): same result shape.
+			done(error instanceof Error ? error : new Error(String(error)), "", "");
+		}
 	});
 
 export const SSH_ATTEMPTS = 3;
@@ -138,15 +161,17 @@ export function kaggleEnv(token: string | undefined, cwd: string | undefined, ba
 	const value = fromEnv || dotenv.get(token) || [...dotenv].find(([k]) => k.toLowerCase() === lower)?.[1];
 	if (!value) return { error: `the Kaggle key named "${token}" is not in Pi's environment nor in ${cwd ? join(cwd, ".env") : "the project's .env"}` };
 	const env: NodeJS.ProcessEnv = { ...base, KAGGLE_API_TOKEN: value, PYTHONIOENCODING: base.PYTHONIOENCODING ?? "utf-8" };
-	// Only this key: an older username/key pair in the environment must not win over it.
-	for (const k of Object.keys(env)) if (/^KAGGLE_(USERNAME|KEY)$/i.test(k)) delete env[k];
+	// Only this key: an older username/key pair, or the CLI's stored OAuth login (tried first when
+	// enabled), must not win over it.
+	for (const k of Object.keys(env)) if (/^KAGGLE_(USERNAME|KEY|ENABLE_OAUTH)$/i.test(k)) delete env[k];
 	return { env, secret: value };
 }
 
 /**
  * The `kaggle` CLI: `KAGGLE_CLI` if set, the project's virtualenv, PATH, then the usual install
- * places (a Pi started outside an Anaconda prompt often has no `kaggle` on PATH). Falls back to
- * plain "kaggle" (and its "command not found").
+ * places: Anaconda and, on Windows, the Scripts folders of python.org installs and of `pip --user`
+ * (a Pi started outside an Anaconda prompt, or with Python not on PATH, has no `kaggle` on PATH).
+ * Falls back to plain "kaggle" (and its "command not found").
  */
 export function findKaggle(cwd: string | undefined, env: NodeJS.ProcessEnv = process.env): string {
 	if (env.KAGGLE_CLI && existsSync(env.KAGGLE_CLI)) return env.KAGGLE_CLI;
@@ -159,10 +184,30 @@ export function findKaggle(cwd: string | undefined, env: NodeJS.ProcessEnv = pro
 		...(cwd ? [join(cwd, ".venv", bin), join(cwd, "venv", bin)] : []),
 		...String(env[pathKey] ?? "").split(delimiter).filter(Boolean),
 		...["anaconda3", "miniconda3", "miniforge3", "mambaforge"].map((d) => join(home, d, bin)),
-		...(win ? [] : [join(home, ".local", "bin"), "/opt/conda/bin", "/usr/local/bin"]),
+		...(win
+			? [
+					// %LOCALAPPDATA%\Python\pythoncore-3.x-64, %LOCALAPPDATA%\Programs\Python\Python3x, %APPDATA%\Python\Python3x (pip --user)
+					...subfolders(env.LOCALAPPDATA && join(env.LOCALAPPDATA, "Python")),
+					...subfolders(env.LOCALAPPDATA && join(env.LOCALAPPDATA, "Programs", "Python")),
+					...subfolders(env.APPDATA && join(env.APPDATA, "Python")),
+				].map((d) => join(d, bin))
+			: [join(home, ".local", "bin"), "/opt/conda/bin", "/usr/local/bin"]),
 	];
 	for (const dir of dirs) for (const name of names) if (existsSync(join(dir, name))) return join(dir, name);
 	return "kaggle";
+}
+
+/** Folders inside `parent`, newest name first (Python314 before Python312). Missing parent: none. */
+function subfolders(parent: string | undefined): string[] {
+	if (!parent) return [];
+	try {
+		return readdirSync(parent, { withFileTypes: true })
+			.filter((e) => e.isDirectory())
+			.map((e) => join(parent, e.name))
+			.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+	} catch {
+		return [];
+	}
 }
 
 /** Never let a key reach a message, the journal or the state file. */
@@ -187,10 +232,13 @@ export async function runCheck(check: CheckSpec, exec: ExecRunner, options: Chec
 				secret = k.secret;
 				const got = await exec(findKaggle(options.cwd), ["kernels", "status", check.slug], k.env ? { env: k.env } : undefined);
 				const r = { ...got, stdout: clean(got.stdout, secret), stderr: clean(got.stderr, secret) };
-				const text = `${r.stdout}\n${r.stderr}`.toLowerCase();
 				if (r.code !== 0) return { state: "unknown", detail: (r.stderr || r.stdout).trim().slice(0, 300) || `exit ${r.code}` };
-				if (/complete/.test(text)) return { state: "complete", detail: r.stdout.trim() };
-				if (/error|cancel/.test(text)) return { state: "failed", detail: r.stdout.trim() };
+				// `user/kernel has status "KernelWorkerStatus.RUNNING"`: read the status itself, never the
+				// kernel's name (a kernel called "…-error-analysis" or "…-complete" is not failed or finished).
+				const text = `${r.stdout}\n${r.stderr}`.toLowerCase();
+				const status = /has status\s+"?(?:kernelworkerstatus\.)?([a-z_]+)/.exec(text)?.[1] ?? text.split(check.slug.toLowerCase()).join("");
+				if (/complete/.test(status)) return { state: "complete", detail: r.stdout.trim() };
+				if (/error|cancel/.test(status)) return { state: "failed", detail: r.stdout.trim() };
 				return { state: "running", detail: r.stdout.trim() };
 			}
 			case "kaggle-submission": {

@@ -5,12 +5,15 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { ExecRunner } from "../src/engine/checkers.ts";
 import type { Step } from "../src/engine/types.ts";
-import { type AgentRun, Engine } from "../src/workflow/engine.ts";
+import { type AgentRun, Engine, poolWaitSec } from "../src/workflow/engine.ts";
 
 /** The kaggle CLI, found on PATH or in an install folder (`…/Scripts/kaggle.exe`). */
 const isKaggle = (cmd: string) => /(^|[\\/])kaggle(\.exe|\.cmd|\.bat)?$/i.test(cmd);
 
-type Script = (step: { key: string; kind: string; task: string }) => Record<string, unknown> | "nothing" | "throw" | "busy";
+type Script = (step: { key: string; kind: string; task: string }) => Record<string, unknown> | "nothing" | "throw" | "busy" | "pool";
+/** The multi-account package's error when every account of the pool is cooling down (as seen in a real project). */
+const POOL_ERROR =
+	'the agent failed: quota exceeded or unavailable on every account of pool "anthropic" (anthropic-account-2: rate_limit (429), usable again in 7m17s; anthropic: rate_limit (429), usable again in 1h27m). Last error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}';
 
 /** A project, a fake clock, fake commands and fake agents that answer by step kind. */
 function harness(scripts: Partial<Record<string, Script>>, exec: ExecRunner = async () => ({ code: 0, stdout: "", stderr: "" })) {
@@ -28,6 +31,7 @@ function harness(scripts: Partial<Record<string, Script>>, exec: ExecRunner = as
 		const out = script ? script({ key, kind: step.kind, task }) : { summary: `${step.kind} ok` };
 		if (out === "throw") return { status: "failed", output: "", error: "model error" };
 		if (out === "busy") return { status: "failed", output: "", error: `the agent failed: agent "${agent}" is already running (process 999); wait for it to finish` };
+		if (out === "pool") return { status: "failed", output: "", error: POOL_ERROR };
 		if (out !== "nothing") {
 			mkdirSync(join(dir, ".pi", "competition", "results"), { recursive: true });
 			writeFileSync(join(dir, resultPath[1]!), JSON.stringify(out));
@@ -48,6 +52,7 @@ function harness(scripts: Partial<Record<string, Script>>, exec: ExecRunner = as
 			engine = make(pid);
 			return engine;
 		},
+		now: () => now,
 		advance(ms: number) {
 			now += ms;
 		},
@@ -287,6 +292,65 @@ test("repair: a training recorded as finished without ever being launched runs a
 		await e.tick();
 		assert.equal(e.step("r1.train")!.status, "done");
 		assert.equal(e.step("r1.collect")!.status, "done");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("every account of the pool at its limit: the step waits until the first one is usable, not counted as a failure", async () => {
+	const answers: ReturnType<Script>[] = ["pool", "pool", "pool", "pool", "pool"];
+	const h = harness({ ...happy, scout: () => answers.shift() ?? SCOUT });
+	try {
+		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
+		for (let i = 0; i < 5; i++) {
+			await h.engine.runOne();
+			const step = h.engine.step("r0.scout")!;
+			assert.equal(step.status, "sleeping", "more pool waits than maxStepRetries never reach the user");
+			assert.equal(step.retries, 0);
+			assert.equal(Date.parse(step.wait!.nextCheckAt) - Date.parse(new Date(h.now()).toISOString()), (7 * 60 + 17 + 30) * 1000, "until the earliest account is usable");
+			assert.equal(await h.engine.runOne(), undefined, "nothing runs before");
+			h.advance(8 * 60_000);
+		}
+		assert.ok(h.logs.some((l) => /r0\.scout: every account of pool "anthropic" is at its limit; scout runs again at \d\d:\d\d \(not counted as a failure\)/.test(l)));
+		await h.engine.runOne();
+		assert.equal(h.engine.step("r0.scout")!.status, "done");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("pool wait: parsing the router's message; no account with a time is a real failure", () => {
+	assert.equal(poolWaitSec(POOL_ERROR), 7 * 60 + 17 + 30);
+	assert.equal(poolWaitSec('quota exceeded or unavailable on every account of pool "fable" (anthropic-account-3: rate_limit (429), usable again in 5s)'), 60, "at least a minute");
+	assert.equal(poolWaitSec('quota exceeded or unavailable on every account of pool "fable" (a: billing (402), usable again in 59m10s; b: not logged in)'), 59 * 60 + 10 + 30);
+	assert.equal(poolWaitSec('quota exceeded or unavailable on every account of pool "fable" (a: billing (402), usable again in 30h05m)'), 6 * 3600, "at most 6 hours, then it looks again");
+	assert.equal(poolWaitSec('quota exceeded or unavailable on every account of pool "fable" (a: not logged in)'), undefined);
+	assert.equal(poolWaitSec("model error"), undefined);
+});
+
+test("a step parked by an earlier version because the pool was at its limit runs again by itself", async () => {
+	const answers: ReturnType<Script>[] = ["pool", "pool", "pool"];
+	const h = harness({ ...happy, scout: () => answers.shift() ?? SCOUT });
+	const statePath = join(h.dir, ".pi", "competition", "state.json");
+	try {
+		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
+		// What 0.3.13 left: three failed attempts, then the user was asked.
+		const s = JSON.parse(readFileSync(statePath, "utf8"));
+		Object.assign(s.steps[0], { status: "waiting_user", retries: 3, error: POOL_ERROR, userAction: `failed 3 times: ${POOL_ERROR}. Fix the cause, then /run retry r0.scout` });
+		writeFileSync(statePath, JSON.stringify(s));
+		answers.length = 0; // the pool is usable again
+		const e = h.reopen();
+		await e.runOne();
+		assert.equal(e.step("r0.scout")!.status, "done");
+		assert.ok(h.logs.some((l) => /r0\.scout was waiting for you only because its model's accounts were at their limit/.test(l)));
+		// A step parked for any other reason stays with the user.
+		const t = JSON.parse(readFileSync(statePath, "utf8"));
+		const research = t.steps.find((x: Step) => x.key === "r0.research.t1");
+		Object.assign(research, { status: "waiting_user", retries: 3, error: "the agent failed: model error", userAction: "failed 3 times: the agent failed: model error. Fix the cause, then /run retry r0.research.t1" });
+		writeFileSync(statePath, JSON.stringify(t));
+		const f = h.reopen();
+		await f.tick();
+		assert.equal(f.step("r0.research.t1")!.status, "waiting_user");
 	} finally {
 		h.cleanup();
 	}
@@ -639,7 +703,7 @@ test("a Kaggle check without a login asks the user with the fix; /run recheck wi
 	const calls: string[] = [];
 	const exec: ExecRunner = async (command, args) => {
 		calls.push([command, ...args].join(" "));
-		if (isKaggle(command) && !loggedIn) return { code: 1, stdout: "", stderr: "Authentication required to call the Kaggle API.\nRecommended: kaggle auth login" };
+		if (isKaggle(command) && !loggedIn) return { code: 1, stdout: "", stderr: "You must authenticate before you can call the Kaggle API.\nFollow the instructions to authenticate at: https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md#authentication" };
 		return { code: 0, stdout: "KernelWorkerStatus.RUNNING\nrunning\n", stderr: "" };
 	};
 	const h = harness(happy, exec);
@@ -654,6 +718,7 @@ test("a Kaggle check without a login asks the user with the fix; /run recheck wi
 		const train = h.engine.step("r1.train")!;
 		assert.equal(train.status, "waiting_user");
 		assert.match(train.userAction!, /no login in Pi's environment.*\/run recheck r1\.train .*kind.*command.*Only when the job has really finished: \/run done r1\.train/s);
+		assert.ok(train.userAction!.includes(`/run recheck r1.train '{"kind":"kaggle-kernel","slug":"me/r1","token":"<NAME of the variable holding that key>"}'`), "the fix by key name is spelled out with the job's own check");
 		const agentCalls = h.tasks.length;
 
 		// Watch it again with the project's own status command.
@@ -671,6 +736,70 @@ test("a Kaggle check without a login asks the user with the fix; /run recheck wi
 		h.engine.recheck("r1.train");
 		assert.equal(h.engine.step("r1.train")!.wait!.check.kind, "command", "recheck without a check keeps the current one");
 		assert.throws(() => h.engine.recheck("r1.review"), /no step|only a waiting step/);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("/run recheck on a score check that kept failing: watches again with the same check, interval and reason", async () => {
+	let loggedIn = false;
+	const exec: ExecRunner = async (command, args) => {
+		if (isKaggle(command) && args[0] === "kernels") return { code: 0, stdout: 'me/r1 has status "complete"', stderr: "" };
+		if (isKaggle(command) && !loggedIn) return { code: 1, stdout: "", stderr: "Authentication required to call the Kaggle API." };
+		return { code: 0, stdout: "fileName,date,description,status,publicScore,privateScore\nsub.csv,2026-12-01,comp-r1-a1,pending,,\n", stderr: "" };
+	};
+	const h = harness(happy, exec);
+	try {
+		mkdirSync(join(h.dir, ".pi", "competition"), { recursive: true });
+		writeFileSync(join(h.dir, ".pi", "competition", "workflow.json"), JSON.stringify({ maxCheckErrors: 1, debateTurns: 1 }));
+		await h.engine.start({ name: "Comp", url: "https://www.kaggle.com/competitions/comp", platform: "kaggle", slug: "comp", adopt: false });
+		await runUntilIdle(h);
+		h.advance(601_000);
+		await runUntilIdle(h); // training complete → collect → review → submit → the report step waits for the score
+		const before = h.engine.step("r1.report")!;
+		assert.equal(before.status, "sleeping");
+		const { check, checkEverySec, reason } = before.wait!;
+		assert.equal(check.kind, "kaggle-submission");
+		for (let n = 0; n < 3 && h.engine.step("r1.report")!.status === "sleeping"; n++) {
+			h.advance(301_000);
+			await h.engine.runOne();
+		}
+		const parked = h.engine.step("r1.report")!;
+		assert.equal(parked.status, "waiting_user");
+		assert.match(parked.userAction!, /\/run recheck r1\.report/);
+		const agentCalls = h.tasks.length;
+
+		// The CLI is logged in now: exactly what the message says works, without giving the check again.
+		loggedIn = true;
+		h.engine.recheck("r1.report");
+		const again = h.engine.step("r1.report")!;
+		assert.equal(again.status, "sleeping");
+		assert.deepEqual(again.wait!.check, check);
+		assert.equal(again.wait!.checkEverySec, checkEverySec);
+		assert.equal(again.wait!.reason, reason);
+		await h.engine.tick();
+		assert.equal(h.engine.step("r1.report")!.wait!.lastCheck!.outcome, "running");
+		assert.equal(h.tasks.length, agentCalls, "no agent ran");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("/run recheck after a job's deadline passed keeps watching instead of stopping at once again", async () => {
+	const launched = { summary: "launched", status: "launched", location: "kaggle", check: { kind: "kaggle-kernel", slug: "me/r1" }, checkEverySec: 600, deadline: "2026-12-01T01:00:00Z" };
+	const h = harness({ ...happy, train: () => launched }, async () => ({ code: 0, stdout: 'me/r1 has status "running"', stderr: "" }));
+	try {
+		await toTrain(h);
+		h.advance(2 * 3_600_000);
+		await h.engine.runOne();
+		assert.equal(h.engine.step("r1.train")!.status, "waiting_user");
+		assert.match(h.engine.step("r1.train")!.userAction!, /still not finished at its deadline/);
+		h.engine.recheck("r1.train");
+		await h.engine.tick();
+		const train = h.engine.step("r1.train")!;
+		assert.equal(train.status, "sleeping", "the user chose to keep waiting");
+		assert.equal(train.wait!.deadline, undefined, "a deadline that has passed is not applied again");
+		assert.equal(train.wait!.lastCheck!.outcome, "running");
 	} finally {
 		h.cleanup();
 	}

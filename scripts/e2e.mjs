@@ -320,6 +320,22 @@ try {
 		["no agent ran", agentCalls().length === 8],
 	]);
 
+	await scenario(
+		"16b. /run recheck with a check given as JSON (spaces, quotes) watches the job: checked at once in Pi's bash, nothing runs",
+		["+fake-agents", "--approve", "-p", `/run recheck r1.train '{"kind":"command","command":"echo still busy; echo running"}'`, "/run recheck r1.review", "/run recheck r1.train {broken"],
+		(out) => {
+			const train = state().steps.find((x) => x.key === "r1.train");
+			return [
+				["accepted with the check", /r1\.train: watching again with \{"kind":"command","command":"echo still busy; echo running"\}; first check now/.test(out)],
+				["checked at once: running", /r1\.train: running/.test(out) && train?.wait?.lastCheck?.outcome === "running"],
+				["the step waits on its new check", train?.status === "sleeping" && train?.wait?.check?.command === "echo still busy; echo running" && !train?.userAction],
+				["an unknown step is refused", /no step r1\.review/.test(out)],
+				["a broken check is refused", /the check must be JSON/.test(out)],
+				["no agent ran", agentCalls().length === 8],
+			];
+		},
+	);
+
 	await scenario("17. /run done r1.train continues: collect, review, submit (scored) → Progress.md → next round", ["+fake-agents", "--approve", "-p", "/run done r1.train"], () => {
 		const s = statuses();
 		const progress = existsSync(join(project, "docs", "Progress.md")) ? readFileSync(join(project, "docs", "Progress.md"), "utf8") : "";

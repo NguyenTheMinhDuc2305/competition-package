@@ -69,6 +69,26 @@ const RETRY_BASE_SEC = 60;
 export const AGENT_BUSY_RECHECK_SEC = 120;
 /** The subagent package's error when an agent's session is locked by another run. */
 const AGENT_BUSY = /is already running \(process \d+\)/;
+/** custom-multi-account-package: every account of the model's pool is cooling down (limit, billing, login). */
+const POOL_EXHAUSTED = /quota exceeded or unavailable on every account of pool "([^"]+)"/;
+/** Bounds of the wait for a pool to have a usable account again. */
+const POOL_WAIT_MIN_SEC = 60;
+const POOL_WAIT_MAX_SEC = 6 * 3600;
+
+/**
+ * When the first account of an exhausted pool is usable again, from the router's message
+ * ("…usable again in 7m17s; …usable again in 1h27m"), in seconds. Undefined when no account says
+ * (e.g. none is logged in): that needs the user, it is a real failure.
+ */
+export function poolWaitSec(error: string): number | undefined {
+	if (!POOL_EXHAUSTED.test(error)) return undefined;
+	const secs = [...error.matchAll(/usable again in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/g)]
+		.filter((m) => m[1] || m[2] || m[3])
+		.map((m) => Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0));
+	if (secs.length === 0) return undefined;
+	// A little after the cooldown ends, so the account is free when the step runs again.
+	return Math.min(Math.max(Math.min(...secs) + 30, POOL_WAIT_MIN_SEC), POOL_WAIT_MAX_SEC);
+}
 const REPORT_CHECK_SEC = 300;
 const UNKNOWN_RECHECK_SEC = 120;
 
@@ -214,6 +234,7 @@ export class Engine {
 		step.status = "pending";
 		delete step.wait;
 		delete step.userAction;
+		delete step.parkedWait;
 	}
 
 	#stop(reason: string, status: "stopped" | "done" = "stopped") {
@@ -333,6 +354,19 @@ export class Engine {
 			return;
 		}
 
+		// Every account of the model's pool is at its limit for now (shared cooldowns): not this step's
+		// failure either. Wait until the first account is usable again, then run the agent again.
+		const poolWait = run.status === "failed" ? poolWaitSec(run.error ?? "") : undefined;
+		if (poolWait !== undefined) {
+			const pool = POOL_EXHAUSTED.exec(run.error ?? "")?.[1] ?? "?";
+			this.store.staleResult(step);
+			step.error = run.error;
+			this.#sleep(step, `every account of pool "${pool}" is at its limit`, { kind: "time" }, poolWait);
+			this.#log(`competition: ${step.key}: every account of pool "${pool}" is at its limit; ${step.agent} runs again at ${clock(step.wait!.nextCheckAt)} (not counted as a failure)`, "warning");
+			this.store.save(s, "pool-wait", { step: step.key, pool, waitSec: poolWait });
+			return;
+		}
+
 		const got = this.store.readResult(step);
 		let problem: string | undefined;
 		if (got.value) {
@@ -390,6 +424,7 @@ export class Engine {
 		step.endedAt = this.#iso();
 		delete step.wait;
 		delete step.userAction;
+		delete step.parkedWait;
 	}
 
 	#complete(step: Step, r: Record<string, unknown>) {
@@ -644,6 +679,7 @@ export class Engine {
 		}
 
 		if (this.#repairUnlaunchedTraining()) changed = true;
+		if (this.#resumePoolWaits()) changed = true;
 
 		for (const step of s.steps) {
 			if (step.status !== "sleeping" || !step.wait || Date.parse(step.wait.nextCheckAt) > now) continue;
@@ -690,6 +726,24 @@ export class Engine {
 		return repaired;
 	}
 
+	/**
+	 * Versions before 0.3.14 counted "every account of the pool is at its limit" as failed attempts
+	 * and, after maxStepRetries, handed the step to the user. Such a step runs again by itself (it
+	 * waits again if the pool is still at its limit).
+	 */
+	#resumePoolWaits(): boolean {
+		let resumed = false;
+		for (const step of this.state!.steps) {
+			if (step.status !== "waiting_user" || !/^failed \d+ times: /.test(step.userAction ?? "") || poolWaitSec(step.error ?? "") === undefined) continue;
+			step.retries = 0;
+			this.#requeue(step);
+			this.store.journal("resume-pool-wait", { step: step.key });
+			this.#log(`competition: ${step.key} was waiting for you only because its model's accounts were at their limit (before 0.3.14); it runs again`, "warning");
+			resumed = true;
+		}
+		return resumed;
+	}
+
 	#onCheck(step: Step, outcome: CheckOutcome) {
 		const wait = step.wait!;
 		wait.lastCheck = { at: this.#iso(), outcome: outcome.state, ...(outcome.detail ? { detail: outcome.detail } : {}) };
@@ -719,23 +773,27 @@ export class Engine {
 			wait.checkErrors = (wait.checkErrors ?? 0) + 1;
 			if (wait.checkErrors > this.config.maxCheckErrors) {
 				const job = step.kind === "train" || step.kind === "submit" || step.kind === "report";
-				const kaggleLogin = /authentication required|kaggle auth login|401|unauthorized/i.test(outcome.detail);
+				// Only for a check made with the kaggle CLI: its login is missing, or is another account's.
+				const kaggle = wait.check.kind === "kaggle-kernel" || wait.check.kind === "kaggle-submission";
+				const kaggleLogin = kaggle && /authenticat|kaggle auth login|\b40[13]\b|unauthorized|permission .{0,40}denied|forbidden/i.test(outcome.detail);
 				const hint = kaggleLogin
-					? " The Kaggle CLI has no login in Pi's environment (a project may keep its tokens in .env for its own scripts): /run recheck " +
-						step.key +
-						` '{"kind":"command","command":"<the project's status command printing running|complete|failed>"}', or log the CLI in (kaggle.json or KAGGLE_API_TOKEN) and /run recheck ${step.key}.`
+					? ` The kaggle CLI has no login in Pi's environment that can see this job (a project may keep its keys in .env for its own scripts). Name the key it was launched with: /run recheck ${step.key} '${JSON.stringify({ ...wait.check, token: "<NAME of the variable holding that key>" })}'; or use the project's own status command: /run recheck ${step.key} '{"kind":"command","command":"<prints running|complete|failed>"}'; or log the CLI in (kaggle.json or KAGGLE_API_TOKEN).`
 					: "";
+				const parked = { ...wait };
 				this.#waitUser(
 					step,
 					job
 						? `could not check "${wait.reason}" ${wait.checkErrors} times (${outcome.detail}).${hint} Once the check works: /run recheck ${step.key} (keeps waiting, nothing is rerun). Only when the job has really finished: /run done ${step.key}`
 						: `could not check "${wait.reason}" ${wait.checkErrors} times (${outcome.detail}). Check it yourself, then /run done ${step.key} (or /run retry ${step.key})`,
 				);
+				step.parkedWait = parked;
 				return;
 			}
 		} else wait.checkErrors = 0;
 		if (wait.deadline && this.#now().getTime() > Date.parse(wait.deadline)) {
-			this.#waitUser(step, `still not finished at its deadline (${wait.deadline}): ${wait.reason}. Check it, then /run done ${step.key} or /run retry ${step.key}`);
+			const parked = { ...wait };
+			this.#waitUser(step, `still not finished at its deadline (${wait.deadline}): ${wait.reason}. Check it; to keep waiting: /run recheck ${step.key}; when it has finished: /run done ${step.key}; to start it again: /run retry ${step.key}`);
+			step.parkedWait = parked;
 			return;
 		}
 		// After an inconclusive check, look again soon instead of after the whole interval.
@@ -789,18 +847,26 @@ export class Engine {
 		const s = this.state;
 		const step = this.step(key);
 		if (!s || !step) throw new Error(`no step ${key} (/run status lists them)`);
-		const previous = step.wait?.check ?? (step.result?.check as CheckSpec | undefined);
+		// The wait it had: still sleeping, or parked when it was handed to the user. Older runs did not
+		// keep it: the check is then in the step's result (training) or the submit step's result (score).
+		const was = step.wait ?? step.parkedWait;
+		const submitted = step.kind === "report" && typeof step.input.submitKey === "string" ? this.step(step.input.submitKey)?.result : undefined;
+		const previous = was?.check ?? ((step.result?.check ?? submitted?.check) as CheckSpec | undefined);
 		const next = check ?? previous;
 		if (step.status !== "waiting_user" && step.status !== "sleeping") throw new Error(`${key} is ${step.status}; only a waiting step can be checked again`);
 		if (!next || next.kind === "time" || next.kind === "agent") {
 			throw new Error(`${key} has no job check to run again; give one: /run recheck ${key} '{"kind":"command","command":"…"}'`);
 		}
 		this.lock();
-		const everySec = step.wait?.checkEverySec ?? (typeof step.result?.checkEverySec === "number" ? step.result.checkEverySec : this.config.defaultCheckEverySec);
-		const deadline = step.wait?.deadline ?? (typeof step.result?.deadline === "string" ? step.result.deadline : undefined);
-		const reason = step.wait?.reason ?? (step.kind === "train" ? `training on ${String(step.result?.location ?? "remote")}` : `waiting for ${step.key}`);
+		const fromResult = (name: string) => step.result?.[name] ?? submitted?.[name];
+		const everySec = was?.checkEverySec ?? (typeof fromResult("checkEverySec") === "number" ? (fromResult("checkEverySec") as number) : step.kind === "report" ? REPORT_CHECK_SEC : this.config.defaultCheckEverySec);
+		// A deadline that has passed is not applied again: the user chose to keep waiting.
+		const limit = was?.deadline ?? (typeof step.result?.deadline === "string" ? step.result.deadline : undefined);
+		const deadline = limit && Date.parse(limit) > this.#now().getTime() ? limit : undefined;
+		const reason = was?.reason ?? (step.kind === "train" ? `training on ${String(step.result?.location ?? "remote")}` : step.kind === "report" ? "waiting for the score" : `waiting for ${step.key}`);
 		if (check && step.result) step.result = { ...step.result, check };
 		delete step.userAction;
+		delete step.parkedWait;
 		this.#sleep(step, reason, next, everySec, this.#iso(), deadline);
 		this.store.save(s, "recheck", { step: key, check: next });
 		return `${key}: watching again${check ? ` with ${JSON.stringify(check)}` : ""}; first check now`;

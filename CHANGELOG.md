@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.14]
+
+- Fixed: when every account of the model's pool was at its limit (custom-multi-account-package: `quota exceeded or unavailable on every account of pool …`), each try counted as a failed attempt, and after `maxStepRetries` the step asked the user although the accounts said when they would be usable again. The step now waits until the first account is usable (from the message, +30 s; between 1 minute and 6 hours), not counted as a failure, however often. Only when no account gives a time (e.g. none logged in) is it a failure. A step parked by an earlier version for this reason runs again by itself.
+- Fixed: `/run recheck <step>` on a score check (`rN.report`) that had been handed to the user failed with `has no job check to run again`, although the message said to run exactly that. A job step now keeps its wait (check, interval, reason) when it is handed to the user, and recheck goes back to it; for runs parked by an earlier version the check is taken from the training or submit step's result.
+- Fixed: `/run recheck` after a job's deadline had passed stopped again at the first check. A deadline that has passed is no longer applied (you chose to keep waiting), and the deadline message now offers recheck.
+- Fixed: a Kaggle kernel's status was searched in the whole output, including the kernel's name: a kernel named `…-complete…` counted as finished while running, `…-error…` as failed. The status itself is read now.
+- Fixed (Windows): a `kaggle.cmd`/`kaggle.bat` launcher (pyenv and similar) was found but could not be started (`spawn EINVAL`); it is run through cmd.exe, with plain arguments only.
+- The `kaggle` CLI is also found in the Scripts folders of python.org installs and `pip --user` (`%LOCALAPPDATA%\Python\…`, `%LOCALAPPDATA%\Programs\Python\…`, `%APPDATA%\Python\…`), newest Python first.
+- The login hint now recognises the current CLI's message (`You must authenticate …`) and `Permission … denied`, is shown for Kaggle checks only, and spells out the fix with the job's own check plus `token`. With `token`, `KAGGLE_ENABLE_OAUTH` is not passed on either, so the named key is the one used.
+- Checked against the real kaggle CLI 2.0.1: no login → hint; a key named in the project's `.env` → the kernel's status; the key never appears in output.
+- e2e: `/run recheck` in real Pi with a check given as JSON (spaces, quotes): checked at once in Pi's bash, the step waits on it, nothing runs; an unknown step and a broken check are refused.
+
 ## [0.3.13]
 
 - The Kaggle key a kernel was pushed with is recorded by **name** in its check: `{"kind":"kaggle-kernel","slug":…,"token":"kaggle_training_token1"}` (also for `kaggle-submission`). The workflow reads that key from Pi's environment or the project's `.env` when it checks, gives it only to that `kaggle` process (`KAGGLE_API_TOKEN`), and removes it from any output; the key itself is never stored. Projects that spread kernels over several Kaggle accounts no longer fail with `Authentication required` or `Permission denied`.

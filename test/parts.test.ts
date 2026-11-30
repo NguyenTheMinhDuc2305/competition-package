@@ -44,6 +44,18 @@ test("command checks run in Pi's bash (not cmd.exe), from the project folder", a
 	assert.deepEqual(calls[1], { command: "echo running", args: [], options: { shell: true, cwd: "F:/proj" } });
 });
 
+test("a Kaggle kernel's status is read from the status, not from the kernel's name", async () => {
+	const says = (line: string): ExecRunner => async () => ({ code: 0, stdout: line, stderr: "" });
+	const state = async (slug: string, line: string) => (await runCheck({ kind: "kaggle-kernel", slug }, says(line))).state;
+	assert.equal(await state("me/error-analysis-complete", 'me/error-analysis-complete has status "KernelWorkerStatus.RUNNING"'), "running");
+	assert.equal(await state("me/complete-pipeline", 'me/complete-pipeline has status "KernelWorkerStatus.QUEUED"'), "running");
+	assert.equal(await state("me/run", 'me/run has status "KernelWorkerStatus.COMPLETE"'), "complete");
+	assert.equal(await state("me/run", 'me/run has status "KernelWorkerStatus.ERROR"'), "failed");
+	assert.equal(await state("me/run", 'me/run has status "KernelWorkerStatus.CANCEL_ACKNOWLEDGED"'), "failed");
+	assert.equal(await state("me/run", 'me/run has status "complete"'), "complete", "older CLI output");
+	assert.equal(await state("me/complete-x", "me/complete-x: running"), "running", "an unknown format: the name is still not the status");
+});
+
 test("SSH checks retry dropped connections within one check", async () => {
 	setSshRetryMs(1);
 	let calls = 0;
@@ -174,10 +186,37 @@ test("the kaggle CLI is found in KAGGLE_CLI, the project's virtualenv, PATH or a
 		writeFileSync(join(bin, exe), "");
 		assert.equal(findKaggle(dir, { PATH: other }), join(bin, exe), "the project's virtualenv first");
 		assert.equal(findKaggle(dir, { PATH: "", KAGGLE_CLI: join(other, exe) }), join(other, exe), "KAGGLE_CLI wins");
+		if (win) {
+			// Python not on PATH: python.org installs and pip --user keep kaggle.exe in their Scripts folder.
+			const local = join(dir, "LocalAppData");
+			for (const version of ["pythoncore-3.12-64", "pythoncore-3.15-64"]) mkdirSync(join(local, "Python", version, "Scripts"), { recursive: true });
+			writeFileSync(join(local, "Python", "pythoncore-3.12-64", "Scripts", exe), "");
+			const empty = join(dir, "empty-project");
+			assert.equal(findKaggle(empty, { PATH: "", LOCALAPPDATA: local }), join(local, "Python", "pythoncore-3.12-64", "Scripts", exe));
+			writeFileSync(join(local, "Python", "pythoncore-3.15-64", "Scripts", exe), "");
+			assert.equal(findKaggle(empty, { PATH: "", LOCALAPPDATA: local }), join(local, "Python", "pythoncore-3.15-64", "Scripts", exe), "the newest Python first");
+			assert.equal(findKaggle(empty, { PATH: other, LOCALAPPDATA: local }), join(other, exe), "PATH before the install folders");
+		}
 		const { defaultExec } = await import("../src/engine/checkers.ts");
 		const r = await defaultExec("no-such-command-xyz", []);
 		assert.equal(r.code, 1);
 		assert.match(r.stderr, /no-such-command-xyz: command not found/);
+		if (process.platform === "win32") {
+			// A .cmd/.bat launcher (pyenv and similar shims), in a folder with a space: started through cmd.exe.
+			const shims = join(dir, "my shims");
+			mkdirSync(shims, { recursive: true });
+			writeFileSync(join(shims, "kaggle.bat"), '@echo off\r\necho args=%*\r\necho token=%KAGGLE_API_TOKEN%\r\n');
+			const bat = findKaggle(undefined, { PATH: shims });
+			assert.equal(bat, join(shims, "kaggle.bat"));
+			const ran = await defaultExec(bat, ["kernels", "status", "me/r-1_x"], { env: { ...process.env, KAGGLE_API_TOKEN: "KGAT_fake" } });
+			assert.equal(ran.code, 0, ran.stderr);
+			assert.match(ran.stdout, /args=kernels status me\/r-1_x/);
+			assert.match(ran.stdout, /token=KGAT_fake/, "the key reaches the launcher through the environment");
+			const refused = await defaultExec(bat, ["kernels", "status", "me/x & echo injected"]);
+			assert.equal(refused.code, 1);
+			assert.match(refused.stderr, /cannot be passed to a \.cmd\/\.bat launcher/);
+			assert.doesNotMatch(refused.stdout, /injected/);
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

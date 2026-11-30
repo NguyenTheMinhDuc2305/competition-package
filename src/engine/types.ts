@@ -78,6 +78,11 @@ export interface Step {
 	 * start: not a failed attempt. That run may write this step's result, so it is accepted next time.
 	 */
 	agentBusy?: boolean;
+	/**
+	 * The wait a job step had when it was handed to the user because its checks kept failing or its
+	 * deadline passed. /run recheck goes back to it (same check, interval and reason).
+	 */
+	parkedWait?: WaitInfo;
 }
 
 export interface Competition {
