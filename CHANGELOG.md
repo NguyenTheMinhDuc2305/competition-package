@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.13]
+
+- The Kaggle key a kernel was pushed with is recorded by **name** in its check: `{"kind":"kaggle-kernel","slug":…,"token":"kaggle_training_token1"}` (also for `kaggle-submission`). The workflow reads that key from Pi's environment or the project's `.env` when it checks, gives it only to that `kaggle` process (`KAGGLE_API_TOKEN`), and removes it from any output; the key itself is never stored. Projects that spread kernels over several Kaggle accounts no longer fail with `Authentication required` or `Permission denied`.
+- The trainer is told to record the key's name when it pushes; the collect and cleanup steps are told which key to download and delete with.
+- The `kaggle` CLI is found even when it is not on Pi's PATH: `KAGGLE_CLI`, the project's `.venv`, `PATH`, then `~/anaconda3`, `~/miniconda3` and similar. A command that cannot start now says `command not found` instead of a bare `exit 1`; the CLI's "outdated version" notice is left out of check results.
+
 ## [0.3.12]
 
 - `/run recheck <step> [check JSON]`: watch a waiting job (training, submission) again after its checks failed: error count reset, first check at once, optionally with a new check. The agent and the job do not run again, and the training is not treated as finished (unlike `/run done`).

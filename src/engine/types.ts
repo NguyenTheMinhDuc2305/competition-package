@@ -32,8 +32,13 @@ export type StepKind =
 export type CheckSpec =
 	| { kind: "time" } // wake at nextCheckAt
 	| { kind: "agent" } // wake the step's agent at nextCheckAt (it checks by itself)
-	| { kind: "kaggle-kernel"; slug: string }
-	| { kind: "kaggle-submission"; competition: string; key: string }
+	/**
+	 * `token`: NAME of the variable (Pi's environment or the project's .env) holding the Kaggle API key
+	 * the kernel was pushed / the submission was made with. Never the key itself. Without it the plain
+	 * `kaggle` CLI login is used.
+	 */
+	| { kind: "kaggle-kernel"; slug: string; token?: string }
+	| { kind: "kaggle-submission"; competition: string; key: string; token?: string }
 	| { kind: "ssh-file"; host: string; done: string; failed?: string }
 	| { kind: "command"; command: string }; // prints running | complete | failed on its last line
 

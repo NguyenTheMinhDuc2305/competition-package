@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type ExecRunner, parseCheck, parseCsv, runCheck, setSshRetryMs } from "../src/engine/checkers.ts";
+import { type ExecRunner, findKaggle, parseCheck, parseCsv, runCheck, setSshRetryMs } from "../src/engine/checkers.ts";
 import { DEFAULT_CONFIG, loadConfig } from "../src/workflow/config.ts";
 import { lineChart, writeProgressDocs } from "../src/workflow/progress.ts";
 import { RESULT_SCHEMAS, validateResult } from "../src/workflow/results.ts";
@@ -120,4 +120,65 @@ test("Progress.md and its SVG charts come from the recorded entries", () => {
 		rmSync(dir, { recursive: true, force: true });
 	}
 	assert.match(lineChart("t <&>", ["a"], [{ name: "s", color: "#000", values: [1] }], { yLabel: "y" }), /t &lt;&amp;&gt;/, "text is escaped; one point works");
+});
+
+test("a Kaggle check names the key it was launched with: only the name is stored, the key comes from the environment or .env", async () => {
+	// The name is accepted; a key or anything that is not a variable name is refused.
+	assert.deepEqual(parseCheck({ kind: "kaggle-kernel", slug: "u/k", token: "kaggle_training_token1" }), { kind: "kaggle-kernel", slug: "u/k", token: "kaggle_training_token1" });
+	assert.deepEqual(parseCheck({ kind: "kaggle-submission", competition: "c", key: "k1", token: "KAGGLE_SUB" }), { kind: "kaggle-submission", competition: "c", key: "k1", token: "KAGGLE_SUB" });
+	for (const bad of ["KGAT_0123456789abcdef0123456789abcdef", "a1b2c3d4e5f60718293a4b5c6d7e8f90ab", "my key", "x=y"]) {
+		assert.match(String(parseCheck({ kind: "kaggle-kernel", slug: "u/k", token: bad })), /NAME of the variable/);
+	}
+	assert.deepEqual(parseCheck({ kind: "kaggle-kernel", slug: "u/k" }), { kind: "kaggle-kernel", slug: "u/k" }, "no token: the CLI's own login");
+
+	const dir = mkdtempSync(join(tmpdir(), "competition-token-"));
+	try {
+		writeFileSync(join(dir, ".env"), '# keys\nkaggle_training_token0=KEY-ZERO\nexport kaggle_training_token1="KEY-ONE-SECRET"\n');
+		const seen: Array<NodeJS.ProcessEnv | undefined> = [];
+		const exec: ExecRunner = async (_c, _a, options) => {
+			seen.push(options?.env);
+			return { code: 0, stdout: 'u/k has status "KernelWorkerStatus.RUNNING"', stderr: "" };
+		};
+		const check = { kind: "kaggle-kernel" as const, slug: "u/k", token: "kaggle_training_token1" };
+		assert.equal((await runCheck(check, exec, { cwd: dir })).state, "running");
+		assert.equal(seen[0]?.KAGGLE_API_TOKEN, "KEY-ONE-SECRET", "the key of that name, quotes and export removed");
+		// Without a token the CLI's own login is used: no environment is passed.
+		await runCheck({ kind: "kaggle-kernel", slug: "u/k" }, exec, { cwd: dir });
+		assert.equal(seen[1], undefined);
+		// A name that is nowhere: inconclusive, and says where it looked.
+		const missing = await runCheck({ ...check, token: "kaggle_training_token9" }, exec, { cwd: dir });
+		assert.equal(missing.state, "unknown");
+		assert.match(missing.detail ?? "", /Kaggle key named "kaggle_training_token9" is not in Pi's environment nor in .*\.env/);
+		// A key echoed back by the CLI never reaches the result.
+		const echo: ExecRunner = async () => ({ code: 1, stdout: "", stderr: "401 Unauthorized for token KEY-ONE-SECRET" });
+		const failed = await runCheck(check, echo, { cwd: dir });
+		assert.equal(failed.state, "unknown");
+		assert.ok(!failed.detail?.includes("KEY-ONE-SECRET"));
+		assert.match(failed.detail ?? "", /token \*\*\*/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("the kaggle CLI is found in KAGGLE_CLI, the project's virtualenv, PATH or an install folder; a missing command says so", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "competition-kaggle-"));
+	try {
+		const win = process.platform === "win32";
+		const exe = win ? "kaggle.exe" : "kaggle";
+		const bin = join(dir, ".venv", win ? "Scripts" : "bin");
+		const other = join(dir, "elsewhere");
+		mkdirSync(bin, { recursive: true });
+		mkdirSync(other, { recursive: true });
+		writeFileSync(join(other, exe), "");
+		assert.equal(findKaggle(dir, { PATH: other }), join(other, exe), "on PATH");
+		writeFileSync(join(bin, exe), "");
+		assert.equal(findKaggle(dir, { PATH: other }), join(bin, exe), "the project's virtualenv first");
+		assert.equal(findKaggle(dir, { PATH: "", KAGGLE_CLI: join(other, exe) }), join(other, exe), "KAGGLE_CLI wins");
+		const { defaultExec } = await import("../src/engine/checkers.ts");
+		const r = await defaultExec("no-such-command-xyz", []);
+		assert.equal(r.code, 1);
+		assert.match(r.stderr, /no-such-command-xyz: command not found/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

@@ -3,6 +3,9 @@
  * The command runner is injected (tests use a fake). No Pi imports.
  */
 import { execFile } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
 import type { CheckSpec } from "./types.ts";
 
 export type CheckOutcome =
@@ -15,7 +18,7 @@ export type CheckOutcome =
 export type ExecRunner = (
 	command: string,
 	args: readonly string[],
-	options?: { timeoutMs?: number; shell?: boolean; cwd?: string },
+	options?: { timeoutMs?: number; shell?: boolean; cwd?: string; env?: NodeJS.ProcessEnv },
 ) => Promise<{ code: number; stdout: string; stderr: string }>;
 
 /**
@@ -29,9 +32,12 @@ export interface CheckShell {
 
 export const defaultExec: ExecRunner = (command, args, options = {}) =>
 	new Promise((resolve) => {
-		execFile(command, [...args], { timeout: options.timeoutMs ?? 60_000, shell: options.shell ?? false, cwd: options.cwd, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+		execFile(command, [...args], { timeout: options.timeoutMs ?? 60_000, shell: options.shell ?? false, cwd: options.cwd, env: options.env, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
 			const code = error ? (typeof (error as { code?: unknown }).code === "number" ? ((error as { code: number }).code) : 1) : 0;
-			resolve({ code, stdout: String(stdout ?? ""), stderr: String(stderr ?? (error ? error.message : "")) });
+			const err = String(stderr ?? "");
+			// A command that could not start (not found, …) has no output: say why instead of a bare "exit 1".
+			const why = error && !err.trim() && !String(stdout ?? "").trim() ? ((error as NodeJS.ErrnoException).code === "ENOENT" ? `${command}: command not found` : error.message) : "";
+			resolve({ code, stdout: String(stdout ?? ""), stderr: err || why });
 		});
 	});
 
@@ -85,14 +91,102 @@ export interface CheckOptions {
 	cwd?: string;
 }
 
+// ---- which Kaggle key a job was launched with -------------------------------------------------------
+
+/**
+ * A Kaggle `token` in a check is the NAME of a variable, e.g. `kaggle_training_token1`, never the
+ * key: letters, digits and _, and no part long enough to be a key itself.
+ */
+export function tokenNameProblem(name: string): string | undefined {
+	if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name) || /^KGAT/i.test(name) || name.split("_").some((part) => part.length > 24)) {
+		return "token must be the NAME of the variable holding the Kaggle key (e.g. kaggle_training_token1, from the environment or the project's .env), never the key itself";
+	}
+	return undefined;
+}
+
+/** `KEY=value` lines of a .env file (`export`, quotes and comment lines handled). Missing file: empty. */
+export function readDotEnv(dir: string): Map<string, string> {
+	const out = new Map<string, string>();
+	let text = "";
+	try {
+		text = readFileSync(join(dir, ".env"), "utf8").replace(/^\uFEFF/, "");
+	} catch {
+		return out;
+	}
+	for (const raw of text.split(/\r?\n/)) {
+		const line = raw.trim().replace(/^export\s+/, "");
+		if (!line || line.startsWith("#")) continue;
+		const eq = line.indexOf("=");
+		if (eq <= 0) continue;
+		const value = line.slice(eq + 1).trim().replace(/^(["'])(.*)\1$/s, "$2");
+		out.set(line.slice(0, eq).trim(), value);
+	}
+	return out;
+}
+
+/**
+ * Environment for the `kaggle` CLI with the key named by `token`: from Pi's environment, else the
+ * project's .env. Only this one process gets it. `{}` = no token: the CLI's own login.
+ */
+export function kaggleEnv(token: string | undefined, cwd: string | undefined, base: NodeJS.ProcessEnv = process.env): { env?: NodeJS.ProcessEnv; secret?: string; error?: string } {
+	if (!token) return {};
+	const problem = tokenNameProblem(token);
+	if (problem) return { error: problem };
+	const lower = token.toLowerCase();
+	const fromEnv = base[token] ?? Object.entries(base).find(([k]) => k.toLowerCase() === lower)?.[1];
+	const dotenv = cwd ? readDotEnv(cwd) : new Map<string, string>();
+	const value = fromEnv || dotenv.get(token) || [...dotenv].find(([k]) => k.toLowerCase() === lower)?.[1];
+	if (!value) return { error: `the Kaggle key named "${token}" is not in Pi's environment nor in ${cwd ? join(cwd, ".env") : "the project's .env"}` };
+	const env: NodeJS.ProcessEnv = { ...base, KAGGLE_API_TOKEN: value, PYTHONIOENCODING: base.PYTHONIOENCODING ?? "utf-8" };
+	// Only this key: an older username/key pair in the environment must not win over it.
+	for (const k of Object.keys(env)) if (/^KAGGLE_(USERNAME|KEY)$/i.test(k)) delete env[k];
+	return { env, secret: value };
+}
+
+/**
+ * The `kaggle` CLI: `KAGGLE_CLI` if set, the project's virtualenv, PATH, then the usual install
+ * places (a Pi started outside an Anaconda prompt often has no `kaggle` on PATH). Falls back to
+ * plain "kaggle" (and its "command not found").
+ */
+export function findKaggle(cwd: string | undefined, env: NodeJS.ProcessEnv = process.env): string {
+	if (env.KAGGLE_CLI && existsSync(env.KAGGLE_CLI)) return env.KAGGLE_CLI;
+	const win = process.platform === "win32";
+	const names = win ? ["kaggle.exe", "kaggle.cmd", "kaggle.bat"] : ["kaggle"];
+	const bin = win ? "Scripts" : "bin";
+	const pathKey = Object.keys(env).find((k) => k.toLowerCase() === "path") ?? "PATH";
+	const home = homedir();
+	const dirs = [
+		...(cwd ? [join(cwd, ".venv", bin), join(cwd, "venv", bin)] : []),
+		...String(env[pathKey] ?? "").split(delimiter).filter(Boolean),
+		...["anaconda3", "miniconda3", "miniforge3", "mambaforge"].map((d) => join(home, d, bin)),
+		...(win ? [] : [join(home, ".local", "bin"), "/opt/conda/bin", "/usr/local/bin"]),
+	];
+	for (const dir of dirs) for (const name of names) if (existsSync(join(dir, name))) return join(dir, name);
+	return "kaggle";
+}
+
+/** Never let a key reach a message, the journal or the state file. */
+const scrub = (text: string, secret: string | undefined) => (secret ? text.split(secret).join("***") : text);
+/** Key removed, and the CLI's "outdated version" notice dropped (it is not the status). */
+const clean = (text: string, secret: string | undefined) =>
+	scrub(text, secret)
+		.split(/\r?\n/)
+		.filter((line) => !/outdated .?kaggle.? version|consider upgrading/i.test(line))
+		.join("\n");
+
 export async function runCheck(check: CheckSpec, exec: ExecRunner, options: CheckOptions = {}): Promise<CheckOutcome> {
+	let secret: string | undefined;
 	try {
 		switch (check.kind) {
 			case "time":
 			case "agent":
 				return { state: "complete" };
 			case "kaggle-kernel": {
-				const r = await exec("kaggle", ["kernels", "status", check.slug]);
+				const k = kaggleEnv(check.token, options.cwd);
+				if (k.error) return { state: "unknown", detail: k.error };
+				secret = k.secret;
+				const got = await exec(findKaggle(options.cwd), ["kernels", "status", check.slug], k.env ? { env: k.env } : undefined);
+				const r = { ...got, stdout: clean(got.stdout, secret), stderr: clean(got.stderr, secret) };
 				const text = `${r.stdout}\n${r.stderr}`.toLowerCase();
 				if (r.code !== 0) return { state: "unknown", detail: (r.stderr || r.stdout).trim().slice(0, 300) || `exit ${r.code}` };
 				if (/complete/.test(text)) return { state: "complete", detail: r.stdout.trim() };
@@ -100,7 +194,11 @@ export async function runCheck(check: CheckSpec, exec: ExecRunner, options: Chec
 				return { state: "running", detail: r.stdout.trim() };
 			}
 			case "kaggle-submission": {
-				const r = await exec("kaggle", ["competitions", "submissions", "-c", check.competition, "--csv"]);
+				const k = kaggleEnv(check.token, options.cwd);
+				if (k.error) return { state: "unknown", detail: k.error };
+				secret = k.secret;
+				const got = await exec(findKaggle(options.cwd), ["competitions", "submissions", "-c", check.competition, "--csv"], k.env ? { env: k.env } : undefined);
+				const r = { ...got, stdout: clean(got.stdout, secret), stderr: clean(got.stderr, secret) };
 				if (r.code !== 0) return { state: "unknown", detail: (r.stderr || r.stdout).trim().slice(0, 300) || `exit ${r.code}` };
 				const rows = parseCsv(r.stdout);
 				const row = rows.find((x) => (x.description ?? "").includes(check.key));
@@ -136,7 +234,7 @@ export async function runCheck(check: CheckSpec, exec: ExecRunner, options: Chec
 			}
 		}
 	} catch (error) {
-		return { state: "unknown", detail: error instanceof Error ? error.message : String(error) };
+		return { state: "unknown", detail: scrub(error instanceof Error ? error.message : String(error), secret) };
 	}
 }
 
@@ -150,9 +248,19 @@ export function parseCheck(value: unknown): CheckSpec | string {
 		case "agent":
 			return { kind: v.kind };
 		case "kaggle-kernel":
-			return str("slug") ? { kind: "kaggle-kernel", slug: v.slug as string } : "kaggle-kernel check needs slug";
-		case "kaggle-submission":
-			return str("competition") && str("key") ? { kind: "kaggle-submission", competition: v.competition as string, key: v.key as string } : "kaggle-submission check needs competition and key";
+		case "kaggle-submission": {
+			let token: { token: string } | Record<string, never> = {};
+			if (v.token !== undefined) {
+				if (!str("token")) return "token must be the NAME of the variable holding the Kaggle key";
+				const problem = tokenNameProblem((v.token as string).trim());
+				if (problem) return problem;
+				token = { token: (v.token as string).trim() };
+			}
+			if (v.kind === "kaggle-kernel") return str("slug") ? { kind: "kaggle-kernel", slug: v.slug as string, ...token } : "kaggle-kernel check needs slug";
+			return str("competition") && str("key")
+				? { kind: "kaggle-submission", competition: v.competition as string, key: v.key as string, ...token }
+				: "kaggle-submission check needs competition and key";
+		}
 		case "ssh-file":
 			return str("host") && str("done")
 				? { kind: "ssh-file", host: v.host as string, done: v.done as string, ...(str("failed") ? { failed: v.failed as string } : {}) }

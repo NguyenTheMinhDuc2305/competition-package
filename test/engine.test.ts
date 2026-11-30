@@ -7,6 +7,9 @@ import type { ExecRunner } from "../src/engine/checkers.ts";
 import type { Step } from "../src/engine/types.ts";
 import { type AgentRun, Engine } from "../src/workflow/engine.ts";
 
+/** The kaggle CLI, found on PATH or in an install folder (`…/Scripts/kaggle.exe`). */
+const isKaggle = (cmd: string) => /(^|[\\/])kaggle(\.exe|\.cmd|\.bat)?$/i.test(cmd);
+
 type Script = (step: { key: string; kind: string; task: string }) => Record<string, unknown> | "nothing" | "throw" | "busy";
 
 /** A project, a fake clock, fake commands and fake agents that answer by step kind. */
@@ -82,8 +85,8 @@ async function runUntilIdle(h: ReturnType<typeof harness>, max = 40) {
 test("a whole round: debate, plan, train on Kaggle (checker), collect, review, submit, score → progress docs, next round", async () => {
 	let kernel = "running";
 	const exec: ExecRunner = async (cmd, args) => {
-		if (cmd === "kaggle" && args[0] === "kernels") return { code: 0, stdout: `me/r1 has status "${kernel}"`, stderr: "" };
-		if (cmd === "kaggle" && args[0] === "competitions") return { code: 0, stdout: "fileName,date,description,status,publicScore,privateScore\nsub.csv,2026-12-01,comp-r1-a1,complete,0.8,\n", stderr: "" };
+		if (isKaggle(cmd) && args[0] === "kernels") return { code: 0, stdout: `me/r1 has status "${kernel}"`, stderr: "" };
+		if (isKaggle(cmd) && args[0] === "competitions") return { code: 0, stdout: "fileName,date,description,status,publicScore,privateScore\nsub.csv,2026-12-01,comp-r1-a1,complete,0.8,\n", stderr: "" };
 		return { code: 1, stdout: "", stderr: "unexpected" };
 	};
 	const h = harness(happy, exec);
@@ -596,12 +599,47 @@ test("checker errors are retried, then the user is asked; the deadline stops the
 	}
 });
 
+test("the key a kernel was pushed with is recorded by name: checks use it, and the collect step is told to download with it", async () => {
+	const envs: Array<string | undefined> = [];
+	let kernel = "running";
+	const exec: ExecRunner = async (cmd, args, options) => {
+		if (isKaggle(cmd) && args[0] === "kernels") {
+			envs.push(options?.env?.KAGGLE_API_TOKEN);
+			return { code: 0, stdout: `me/r1 has status "${kernel}"`, stderr: "" };
+		}
+		return { code: 0, stdout: "", stderr: "" };
+	};
+	const h = harness(
+		{ ...happy, train: () => ({ summary: "launched", status: "launched", location: "kaggle", check: { kind: "kaggle-kernel", slug: "me/r1", token: "kaggle_training_token1" }, checkEverySec: 600, remoteResources: ["kernel me/r1"] }) },
+		exec,
+	);
+	try {
+		writeFileSync(join(h.dir, ".env"), "kaggle_training_token1=SECRET-ONE\n");
+		await toTrain(h);
+		assert.match(h.tasks.find((t) => t.key === "r1.train")!.task, /token is the NAME of the variable holding the Kaggle API key you pushed with/);
+		assert.deepEqual(h.engine.step("r1.train")!.wait!.check, { kind: "kaggle-kernel", slug: "me/r1", token: "kaggle_training_token1" });
+		h.advance(601_000);
+		await h.engine.runOne();
+		assert.equal(h.engine.step("r1.train")!.wait!.lastCheck!.outcome, "running");
+		kernel = "KernelWorkerStatus.COMPLETE";
+		h.advance(601_000);
+		await h.engine.runOne();
+		assert.deepEqual(envs, ["SECRET-ONE", "SECRET-ONE"], "every check used the key of that name");
+		const collect = h.tasks.find((t) => t.key === "r1.collect")!;
+		assert.match(collect.task, /pushed with the Kaggle key named `kaggle_training_token1`.*Download the kernel output and delete the kernel and its datasets with that same key/s);
+		assert.ok(!readFileSync(join(h.dir, ".pi", "competition", "state.json"), "utf8").includes("SECRET-ONE"), "the key itself is never stored");
+		assert.ok(!readFileSync(join(h.dir, ".pi", "competition", "journal.jsonl"), "utf8").includes("SECRET-ONE"));
+	} finally {
+		h.cleanup();
+	}
+});
+
 test("a Kaggle check without a login asks the user with the fix; /run recheck with a project command resumes watching without rerunning anything", async () => {
 	let loggedIn = false;
 	const calls: string[] = [];
 	const exec: ExecRunner = async (command, args) => {
 		calls.push([command, ...args].join(" "));
-		if (command === "kaggle" && !loggedIn) return { code: 1, stdout: "", stderr: "Authentication required to call the Kaggle API.\nRecommended: kaggle auth login" };
+		if (isKaggle(command) && !loggedIn) return { code: 1, stdout: "", stderr: "Authentication required to call the Kaggle API.\nRecommended: kaggle auth login" };
 		return { code: 0, stdout: "KernelWorkerStatus.RUNNING\nrunning\n", stderr: "" };
 	};
 	const h = harness(happy, exec);

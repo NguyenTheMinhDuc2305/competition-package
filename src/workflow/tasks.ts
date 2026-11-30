@@ -55,6 +55,15 @@ function footer(step: Step, ctx: TaskContext): string[] {
 
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 
+/** Name of the Kaggle key a training step's kernel was pushed with (its check's `token`), if any. */
+function launchToken(ctx: TaskContext, trainKey: unknown): string | undefined {
+	const train = ctx.state.steps.find((s) => s.key === trainKey);
+	const check = (train?.wait?.check ?? train?.result?.check) as { kind?: string; token?: unknown } | undefined;
+	return check?.kind === "kaggle-kernel" && typeof check.token === "string" ? check.token : undefined;
+}
+const sameKey = (token: string, what: string) =>
+	`- The kernel was pushed with the Kaggle key named \`${token}\` (Pi's environment or the project's .env). ${what} with that same key: give its value to the kaggle CLI as KAGGLE_API_TOKEN (or use the project's script that does), never print or store it. Other accounts cannot see this kernel.`;
+
 function body(step: Step, ctx: TaskContext): string[] {
 	const r = step.round;
 	const i = step.input;
@@ -152,16 +161,18 @@ function body(step: Step, ctx: TaskContext): string[] {
 				i.location === "colab"
 					? `- Colab: do NOT run it. Write a notebook with placeholders (MINIO_ENDPOINT, MINIO_ACCESS_KEY, MINIO_SECRET_KEY, GITHUB_TOKEN, WANDB_API_KEY), the bootstrap (clone the commit, download data from MinIO, train with W&B) and a last cell zipping the outputs; write instructions saying to put the zip into ${W}/runs/r${r}/. Result: status needs_user with the message for the user.`
 					: i.location === "kaggle"
-						? "- Kaggle (Kaggle API): create a temporary PRIVATE dataset with the credentials (MinIO, GitHub token, W&B key, from environment variables) and a kernel containing only a bootstrap (read credentials → clone the commit → download data → train → write outputs), internet on. Push and start it. Result: status launched with a check that works with the SAME Kaggle login you pushed with: {kind: kaggle-kernel, slug} only if the plain `kaggle` CLI is logged in by itself (no extra token or env; test `kaggle kernels status <slug>` first). If you pushed through the project's own script or a token from .env (several accounts), or there are several kernels, use one {kind: command} check instead: a bash command, run from the project folder, that uses that same script/token and prints running|complete|failed on its last line (test it with your bash tool first, and never put a token in the command). List the dataset and kernel in remoteResources."
+						? "- Kaggle (Kaggle API): create a temporary PRIVATE dataset with the credentials (MinIO, GitHub token, W&B key, from environment variables) and a kernel containing only a bootstrap (read credentials → clone the commit → download data → train → write outputs), internet on. Push and start it. Result: status launched with check {kind: kaggle-kernel, slug, token}: token is the NAME of the variable holding the Kaggle API key you pushed with (in Pi's environment or the project's .env, e.g. kaggle_training_token1), never the key itself; the workflow checks the kernel, and the trainer later downloads and cleans up, with that key. Omit token only if you pushed with the plain `kaggle` CLI's own login. Several kernels: one {kind: command} check, a bash command run from the project folder that prints running|complete|failed on its last line (test it with your bash tool first; never put a key in it). Record the key's name in your handoff too. List the dataset and kernel in remoteResources."
 						: "- SSH: create a temporary run directory, a temporary credentials file in it (owner-only), clone the commit, download data from MinIO, start training in the background so that it writes a DONE (or FAILED) marker file when it ends. Result: status launched with check {kind: ssh-file, host, done, failed}; list the run directory in remoteResources.",
 				"- Never print or store credentials anywhere else. Record start time and location in your handoff.",
 				`- Write your handoff to ${handoff}.`,
 			];
-		case "collect":
+		case "collect": {
+			const token = launchToken(ctx, i.trainKey);
 			return [
 				"## Read",
 				`- ${W}/handoff/${str(i.trainKey)}.md and the training step's result (location, remote resources). Training ${i.trainingFailed ? "FAILED — collect the logs to explain why" : "finished"}.`,
 				"## Do",
+				...(token ? [sameKey(token, "Download the kernel output and delete the kernel and its datasets")] : []),
 				`- First inspect the existing outputs in ${W}/runs/r${r}/ and the previous collection handoff, if any. If they were already downloaded and remote resources removed, verify the local files instead of redownloading or relaunching training. Never launch training in a collect step.`,
 				`- Download any missing outputs to ${W}/runs/r${r}/ (Kaggle: kernel output via the API; SSH: rsync/scp) and verify they are complete and readable. For failed training, verify the logs and partial outputs actually produced before failure; do not require weights/predictions for stages that never ran.`,
 				"- status describes collection ONLY: report status ok and downloadVerified true once outputs/logs are verified, even if training FAILED. The engine already knows the training outcome and routes failed training to the solver for a fix. cleanup.done alone does not prove a successful download. Record the files checked and how you verified them in the handoff.",
@@ -170,13 +181,18 @@ function body(step: Step, ctx: TaskContext): string[] {
 				"- Add CV and the W&B link to the proposal file. Record usage (location, GPU hours, start, end).",
 				`- Write your handoff to ${handoff}.`,
 			];
-		case "cleanup":
+		}
+		case "cleanup": {
+			const collect = ctx.state.steps.find((s) => s.key === i.collectKey);
+			const token = launchToken(ctx, collect?.input.trainKey);
 			return [
 				"## Read",
 				`- ${W}/handoff/${str(i.collectKey)}.md: remote resources not deleted yet: ${(i.remaining as string[] | undefined)?.join(", ") || "see the handoff"}.`,
 				"## Do",
+				...(token ? [sameKey(token, "Delete the kernel and its datasets")] : []),
 				"- Delete them (code, data, credentials, datasets, kernels, run directories), never protected resources. Report exactly what was deleted and what could not be.",
 			];
+		}
 		case "review":
 			return [
 				"## Read",
@@ -202,7 +218,7 @@ function body(step: Step, ctx: TaskContext): string[] {
 				"- Discover browser actions using tool_search or the MCP gateway. If API access is unavailable, try the authenticated browser (and vice versa for a supported, configured API). Never invent endpoints, export browser cookies or bypass CAPTCHA/access controls.",
 				"- Verify actual acceptance in submission history and record the submission ID/URL, filename/version, timestamp and key in the handoff. After an uncertain upload outcome, check history before any retry or change of channel to avoid duplicates. If acceptance remains uncertain, report needs_user without another upload.",
 				"- If genuinely blocked by login, permissions, enrollment/terms, CAPTCHA or unavailable tools, report status needs_user with message describing the minimal action needed; do not report submitted/scored without platform evidence. After /run done, check submission history first, then finish submission yourself.",
-				"- If the score is already shown: status scored with lb, rank and the rank-1 score (top1). Otherwise status submitted with a check (Kaggle: kaggle-submission with this key; elsewhere: agent).",
+				"- If the score is already shown: status scored with lb, rank and the rank-1 score (top1). Otherwise status submitted with a check (Kaggle: kaggle-submission with this key, and token = the NAME of the variable holding the Kaggle API key you submitted with, unless that is the plain kaggle CLI's own login; elsewhere: agent).",
 				`- Write your handoff to ${handoff}.`,
 			];
 		case "report":
