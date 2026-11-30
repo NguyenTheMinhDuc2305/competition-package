@@ -215,6 +215,80 @@ test("a busy agent (its session locked by another run) is not a failure: the ste
 	}
 });
 
+for (const first of ["throw", "nothing", "busy"] as const) {
+	test(`a training step waiting to run again (${first}) is not a finished training: no collect before it really launched`, async () => {
+		const answers: ReturnType<Script>[] = [first];
+		const launched = { summary: "launched", status: "launched", location: "kaggle", check: { kind: "kaggle-kernel", slug: "me/r1" }, checkEverySec: 600 };
+		const h = harness({ ...happy, train: () => answers.shift() ?? launched }, async () => ({ code: 0, stdout: 'me/r1 has status "running"', stderr: "" }));
+		try {
+			await h.engine.start({ name: "Comp", platform: "other", adopt: false });
+			await runUntil(h, () => h.engine.step("r1.train")?.status === "sleeping");
+			const train = h.engine.step("r1.train")!;
+			assert.equal(train.wait!.check.kind, "time", "waiting to run its agent again");
+			assert.equal(train.result, undefined);
+			// The wait is over: the trainer runs again. Before the fix the step was marked done here
+			// ("training finished") and a collect step started for a training that never launched.
+			h.advance(121_000);
+			const ran = await h.engine.runOne();
+			assert.equal(ran?.key, "r1.train", "the trainer runs again");
+			assert.equal(h.engine.step("r1.collect"), undefined, "nothing to collect yet");
+			assert.ok(!h.logs.some((l) => /training (finished|FAILED) (r1.train)/.test(l)));
+			const again = h.engine.step("r1.train")!;
+			assert.equal(again.status, "sleeping");
+			assert.equal(again.wait!.check.kind, "kaggle-kernel", "now it waits for the launched job");
+			assert.equal(h.tasks.filter((t) => t.key === "r1.train").length, 2);
+		} finally {
+			h.cleanup();
+		}
+	});
+}
+
+test("repair: a training recorded as finished without ever being launched runs again; a training the user ran is left alone", async () => {
+	const launched = { summary: "launched", status: "launched", location: "kaggle", check: { kind: "kaggle-kernel", slug: "me/r1" }, checkEverySec: 600 };
+	const h = harness({ ...happy, train: () => launched }, async () => ({ code: 0, stdout: 'me/r1 has status "running"', stderr: "" }));
+	const statePath = join(h.dir, ".pi", "competition", "state.json");
+	/** What the bug left behind: the train step done without a result, and a collect step for it. */
+	const corrupt = (collect: Record<string, unknown>) => {
+		const s = JSON.parse(readFileSync(statePath, "utf8"));
+		const train = s.steps.find((x: Step) => x.key === "r1.train");
+		Object.assign(train, { status: "done", retries: 1, error: "the agent failed: This extension ctx is stale", endedAt: "2026-12-01T00:10:00.000Z" });
+		delete train.result;
+		delete train.wait;
+		s.steps = s.steps.filter((x: Step) => x.kind !== "collect");
+		s.steps.push({ key: "r1.collect", kind: "collect", agent: "trainer", round: 1, input: { proposal: "proposal01", location: "kaggle", planKey: "r1.plan", attempt: 1, trainKey: "r1.train", trainingFailed: false }, createdAt: "2026-12-01T00:10:00.000Z", retries: 3, ...collect });
+		writeFileSync(statePath, JSON.stringify(s));
+	};
+	try {
+		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
+		await runUntil(h, () => h.engine.step("r1.train")?.status === "sleeping");
+		corrupt({ status: "waiting_user", userAction: "failed 3 times: the agent failed: This extension ctx is stale" });
+		let e = h.reopen();
+		const ran = await e.runOne();
+		assert.equal(ran?.key, "r1.train", "the training step runs again");
+		assert.equal(e.step("r1.collect"), undefined, "the collect step for a training that never ran is dropped");
+		assert.equal(e.step("r1.train")!.status, "sleeping");
+		assert.equal(e.step("r1.train")!.wait!.check.kind, "kaggle-kernel");
+		assert.equal(e.step("r1.train")!.retries, 0);
+		assert.ok(h.logs.some((l) => /r1.train was recorded as finished although no training had been launched.*r1.collect was dropped/.test(l)));
+		assert.ok(readFileSync(join(h.dir, ".pi", "competition", "journal.jsonl"), "utf8").includes('"repair-unlaunched-training"'));
+
+		// The user ran the training (Colab, /run done): no result either, but that is not the bug.
+		corrupt({ status: "pending", retries: 0, input: { proposal: "proposal01", location: "colab", planKey: "r1.plan", attempt: 1, trainKey: "r1.train", trainingFailed: false, userRan: true } });
+		e = h.reopen();
+		await e.tick();
+		assert.equal(e.step("r1.train")!.status, "done");
+		assert.equal(e.step("r1.collect")!.status, "pending");
+		// A collect step that already finished is history: left alone too.
+		corrupt({ status: "done", retries: 0, result: { summary: "collected", status: "ok", localPath: "x", cleanup: { done: true, remaining: [] } } });
+		e = h.reopen();
+		await e.tick();
+		assert.equal(e.step("r1.train")!.status, "done");
+		assert.equal(e.step("r1.collect")!.status, "done");
+	} finally {
+		h.cleanup();
+	}
+});
+
 test("dispose (Pi reloads or exits): the running agent is stopped, nothing more is written, the next engine resumes the step", async () => {
 	const h = harness(happy);
 	try {

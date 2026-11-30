@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.11]
+
+- Fixed: a training step that was only waiting to run its agent again (retry after a failed attempt, or a busy agent since 0.3.10) was treated as a finished training when the wait ended: the step was marked done ("training finished … collecting the results") although nothing had been launched, and a collect step started. Only a wait for the launched job (kernel, SSH marker, command check) can end a training now; the other waits run the trainer again.
+- Repair: a workflow left in that state by an earlier version (training step done without a result, collect step not finished) is corrected by itself the next time it runs: the collect step is dropped and the training step runs again. Steps the user declared done with `/run done` are left alone.
+- New `npm run check:reload`: real Pi with the real subagent and multi-account packages; reloads Pi while a step's agent has a model request open and checks that the agent is stopped, its lock released, and the step resumed and finished without `already running`, a stale engine, or the user. (It fails on competition 0.3.9 + subagents 0.4.1, passes on 0.3.10 + 0.4.2.)
+
 ## [0.3.10]
 
 - Fixed: `/reload` while a step's agent was running left the old engine alive. It kept the agent running, then carried on with a stale ctx (`This extension ctx is stale …`) and wrote `state.json` alongside the reloaded engine, which meanwhile retried the step and failed on the agent's lock (`agent "solver" is already running (process N)`) until the step needed the user. Now reloading or closing Pi disposes the engine: its agent is stopped, it runs and writes nothing more, and the step stays `running` so the reloaded engine resumes it (accepting its result when the agent had written a valid one).

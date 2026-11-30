@@ -643,6 +643,8 @@ export class Engine {
 			return;
 		}
 
+		if (this.#repairUnlaunchedTraining()) changed = true;
+
 		for (const step of s.steps) {
 			if (step.status !== "sleeping" || !step.wait || Date.parse(step.wait.nextCheckAt) > now) continue;
 			const outcome = await runCheck(step.wait.check, this.#deps.exec, { shell: this.#deps.checkShell?.(), cwd: this.#deps.projectDir });
@@ -659,10 +661,43 @@ export class Engine {
 		if (changed) this.store.save(s, "tick");
 	}
 
+	/**
+	 * Repair what versions before 0.3.11 could leave behind: a training step that only waited to run
+	 * its agent again was marked done ("training finished") although nothing had been launched, and
+	 * a collect step was started for it. Such a step is done without any result. It is run again and
+	 * its collect step, if not finished, is dropped. (A step the user declared done with /run done is
+	 * left alone: its collect step says so.)
+	 */
+	#repairUnlaunchedTraining(): boolean {
+		const s = this.state!;
+		let repaired = false;
+		for (const train of s.steps) {
+			if (train.kind !== "train" || train.status !== "done" || train.result) continue;
+			const collect = s.steps.find((x) => x.kind === "collect" && x.input.trainKey === train.key);
+			if (!collect || collect.input.userRan === true || collect.status === "done" || collect === this.#busy) continue;
+			this.store.staleResult(collect);
+			s.steps.splice(s.steps.indexOf(collect), 1);
+			train.status = "pending";
+			train.retries = 0;
+			delete train.error;
+			delete train.endedAt;
+			delete train.wait;
+			delete train.userAction;
+			this.store.journal("repair-unlaunched-training", { step: train.key, dropped: collect.key });
+			this.#log(`competition: ${train.key} was recorded as finished although no training had been launched (a bug before 0.3.11); it runs again, and ${collect.key} was dropped`, "warning");
+			repaired = true;
+		}
+		return repaired;
+	}
+
 	#onCheck(step: Step, outcome: CheckOutcome) {
 		const wait = step.wait!;
 		wait.lastCheck = { at: this.#iso(), outcome: outcome.state, ...(outcome.detail ? { detail: outcome.detail } : {}) };
-		const external = step.kind === "train";
+		// A training step sleeps for two different reasons: its launched job (a job check: kernel, SSH
+		// marker, command; a launched training never has a time check, see validateResult), or to run
+		// its agent again (retry backoff, busy agent: a time check). Only the first is a training that
+		// ends; the second must run the trainer again, never count as "training finished".
+		const external = step.kind === "train" && wait.check.kind !== "time";
 		if (outcome.state === "complete" || (outcome.state === "failed" && external)) {
 			if (external) {
 				this.#done(step);

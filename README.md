@@ -64,7 +64,7 @@ pi install git:github.com/NguyenTheMinhDuc2305/competition-package
 pi update --extensions
 
 # Optional: pin released versions (e.g. to keep one version during a competition)
-pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.6
+pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.11
 
 # Check
 pi list
@@ -275,6 +275,7 @@ Existing projects: after updating/reloading the extension, use `/init --force` t
 | `could not check (Connection closed by … port …)` on an SSH training | The server dropped the connection. Each check already tries 3 times and the next check comes after 2, 4, 8 … minutes; after `maxCheckErrors` failed checks it asks you. If it is constant, check `ssh <host> echo ok` from PowerShell and the server's sshd limits |
 | `could not check (unexpected output (exit 1): <3>WSL … execvpe(/bin/bash) failed …)` | Before 0.3.9, command checks ran through `cmd.exe`, where `bash` is WSL's launcher in System32. Update (`pi update`), close the Pi window running the workflow and open it again in the repository: the overdue check runs at once in Git Bash and the count of failed checks resets. Do **not** `/run retry` a waiting training step (that runs the trainer again); if it already asks for you, `/run done` only after the job really finished |
 | `agent "…" is already running (process N)` after a `/reload`, or `This extension ctx is stale …` | Before 0.3.10 (competition) and 0.4.2 (subagents), reloading while an agent ran left it running on the old extension. Update both, then close that Pi window and open it again (a reload is not enough to free a lock the old version left). A step whose agent had finished is picked up from its result; otherwise it runs again |
+| A training was "finished" and collected although nothing was launched (`rN.train` done right after a failed attempt) | A bug before 0.3.11 (a wait to run the trainer again counted as the end of the training). Update; the workflow repairs itself on its next run: the collect step is dropped and the training step runs again |
 | An agent waits `busy with another run of its session` | Another run of the same agent (another window, or a run still finishing) holds its session; the step waits and is not counted as a failure |
 | Autoloop restarted by itself when you opened Pi | That is intended; `/autoloop off` to stop it |
 
