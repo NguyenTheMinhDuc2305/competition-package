@@ -69,6 +69,12 @@ const RETRY_BASE_SEC = 60;
 export const AGENT_BUSY_RECHECK_SEC = 120;
 /** The subagent package's error when an agent's session is locked by another run. */
 const AGENT_BUSY = /is already running \(process \d+\)/;
+/**
+ * Pi's error for an extension instance used after /reload or a session replacement. An engine that
+ * gets it is itself left over from the old instance: its step is not at fault, and the new
+ * instance's engine runs the workflow.
+ */
+const STALE_CTX = /extension ctx is stale after session replacement or reload/;
 /** custom-multi-account-package: every account of the model's pool is cooling down (limit, billing, login). */
 const POOL_EXHAUSTED = /quota exceeded or unavailable on every account of pool "([^"]+)"/;
 /** Bounds of the wait for a pool to have a usable account again. */
@@ -343,6 +349,14 @@ export class Engine {
 		}
 		if (this.#disposed) return; // Pi reloaded or closed: the next engine resumes this step
 		if (step.status !== "running") return; // aborted
+
+		// This engine belongs to an extension instance Pi has replaced (a reload it missed): stop for
+		// good without writing. Not the step's failure; the current engine resumes the step.
+		if (run.status === "failed" && STALE_CTX.test(run.error ?? "")) {
+			this.#log(`competition: ${step.key}: this workflow instance is left over from before a reload; it stops (the current one continues the step, not counted as a failure)`, "warning");
+			this.dispose();
+			return;
+		}
 
 		// The agent's session was locked by another run (another window, or a run that outlived a
 		// reload): not this step's failure. Wait for it; its result may be this step's (see above).

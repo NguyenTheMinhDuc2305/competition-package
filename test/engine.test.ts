@@ -10,7 +10,9 @@ import { type AgentRun, Engine, poolWaitSec } from "../src/workflow/engine.ts";
 /** The kaggle CLI, found on PATH or in an install folder (`…/Scripts/kaggle.exe`). */
 const isKaggle = (cmd: string) => /(^|[\\/])kaggle(\.exe|\.cmd|\.bat)?$/i.test(cmd);
 
-type Script = (step: { key: string; kind: string; task: string }) => Record<string, unknown> | "nothing" | "throw" | "busy" | "pool";
+type Script = (step: { key: string; kind: string; task: string }) => Record<string, unknown> | "nothing" | "throw" | "busy" | "pool" | "stale";
+/** Pi's error when an extension instance is used after /reload (as seen in a real project). */
+const STALE_ERROR = "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload().";
 /** The multi-account package's error when every account of the pool is cooling down (as seen in a real project). */
 const POOL_ERROR =
 	'the agent failed: quota exceeded or unavailable on every account of pool "anthropic" (anthropic-account-2: rate_limit (429), usable again in 7m17s; anthropic: rate_limit (429), usable again in 1h27m). Last error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}';
@@ -32,6 +34,7 @@ function harness(scripts: Partial<Record<string, Script>>, exec: ExecRunner = as
 		if (out === "throw") return { status: "failed", output: "", error: "model error" };
 		if (out === "busy") return { status: "failed", output: "", error: `the agent failed: agent "${agent}" is already running (process 999); wait for it to finish` };
 		if (out === "pool") return { status: "failed", output: "", error: POOL_ERROR };
+		if (out === "stale") throw new Error(STALE_ERROR); // pi.getAllTools() of a replaced instance
 		if (out !== "nothing") {
 			mkdirSync(join(dir, ".pi", "competition", "results"), { recursive: true });
 			writeFileSync(join(dir, resultPath[1]!), JSON.stringify(out));
@@ -314,6 +317,30 @@ test("every account of the pool at its limit: the step waits until the first one
 		assert.ok(h.logs.some((l) => /r0\.scout: every account of pool "anthropic" is at its limit; scout runs again at \d\d:\d\d \(not counted as a failure\)/.test(l)));
 		await h.engine.runOne();
 		assert.equal(h.engine.step("r0.scout")!.status, "done");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("an engine left over from before a reload (stale ctx) stops without writing; the current engine runs the step", async () => {
+	const answers: ReturnType<Script>[] = ["stale"];
+	const h = harness({ ...happy, scout: () => answers.shift() ?? SCOUT });
+	const statePath = join(h.dir, ".pi", "competition", "state.json");
+	try {
+		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
+		const old = h.engine;
+		await old.runOne();
+		assert.equal(old.disposed, true, "it stops for good");
+		const saved = JSON.parse(readFileSync(statePath, "utf8")).steps[0];
+		assert.equal(saved.status, "running", "no failure written: left for the current engine");
+		assert.equal(saved.retries, 0);
+		assert.equal(saved.error, undefined);
+		assert.equal(await old.runOne(), undefined, "it runs nothing more");
+		assert.ok(h.logs.some((l) => /r0\.scout: this workflow instance is left over from before a reload; it stops/.test(l)));
+		const current = h.reopen();
+		await current.runOne();
+		assert.equal(current.step("r0.scout")!.status, "done");
+		assert.equal(current.step("r0.scout")!.retries, 0);
 	} finally {
 		h.cleanup();
 	}

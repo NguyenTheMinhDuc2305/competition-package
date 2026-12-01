@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.16]
+
+- Fixed: an engine left over from an extension instance Pi had replaced (`/reload` in a Pi window started before 0.3.10) kept running steps beside the current one. Each failed at once with `This extension ctx is stale after session replacement or reload`, was counted as a failed attempt and, after three, handed to the user (seen 19 times in one project: training, collection, solve, discussions, submission). Such an engine now stops for good on that error, writes nothing and counts nothing; the current engine runs the step. Steps parked this way earlier are not resumed automatically (a submission could upload); `/run retry` or `/run skip` them.
+
 ## [0.3.15]
 
 - Added `/run skip <waiting-submit-step> <reason>` for an explicit user decision to forgo an already reviewed submission (e.g. an exact duplicate). Only an active workflow, a waiting submission and its passing review are accepted; the submitter does not run, no upload is attempted and no score is invented. The reason and review are journaled; the old agent result is set aside, the step is completed once and the next round is prepared. A repeat cannot advance another round. With autoloop on, the next round runs immediately (use `/autoloop off` first if desired). Earlier uncertain uploads still require checking platform history separately.

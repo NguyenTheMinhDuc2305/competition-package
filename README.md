@@ -64,7 +64,7 @@ pi install git:github.com/NguyenTheMinhDuc2305/competition-package
 pi update --extensions
 
 # Optional: pin released versions (e.g. to keep one version during a competition)
-pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.15
+pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.16
 
 # Check
 pi list
@@ -284,6 +284,7 @@ Existing projects: after updating/reloading the extension, use `/init --force` t
 | `could not check … Authentication required to call the Kaggle API` | The check calls the plain `kaggle` CLI, which has no login in Pi's environment: the key the kernel was pushed with lives elsewhere (e.g. `kaggle_training_token1` in the project's `.env`). The kernel keeps running: **do not `/run done` or `/run retry`**. Name that key in the check: `/run recheck <step> '{"kind":"kaggle-kernel","slug":"user/kernel","token":"kaggle_training_token1"}'`. From 0.3.13 the trainer records the key's name itself |
 | `could not check (Permission 'kernels.get' was denied …)` | The key named in `token` belongs to another Kaggle account than the kernel; name the key of the account that pushed it (`/run recheck` as above) |
 | A step waits with `every account of pool "…" is at its limit` | All accounts of the agent's model are on cooldown (limit, billing). The step runs again by itself when the first one is usable (time in the message, `/pool` shows the cooldowns); nothing to do. To use an account sooner (topped up): `/pool reset <pool>` (or `/pool clear`), then `/run retry <step>` |
+| A step `failed 3 times: the agent failed: This extension ctx is stale after session replacement or reload` | A Pi window started before 0.3.10 kept its old workflow running after `/reload`, beside the new one. Close that Pi window completely and start it again (an update alone does not remove the old one from memory). Since 0.3.16 such a left-over instance stops at once without recording a failure. The steps it parked stay with you: `/run retry <step>`, or for a submission you do not want, `/run skip <step> <reason>` |
 | `could not check (kaggle: command not found)` | The `kaggle` CLI is not installed where the workflow looks: set `KAGGLE_CLI` to its full path before starting Pi, or install it in the project's `.venv` |
 | Autoloop restarted by itself when you opened Pi | That is intended; `/autoloop off` to stop it |
 
