@@ -5,6 +5,7 @@
  *   /run status                   where it is: running, sleeping (next check), waiting for you, recent steps
  *   /run done <step>              you did what a waiting step asked (Colab run, manual cleanup, …)
  *   /run retry <step>             run a step's agent again
+ *   /run skip <step> <reason>     explicitly skip a blocked submission without uploading
  *   /run stop [--now]             stop (--now also stops the agent working now; its step re-runs later)
  *   /run resume                   continue a stopped workflow, automatically (Pi's own /resume is for sessions)
  *   /step                         run exactly one step now
@@ -194,13 +195,17 @@ export function registerWorkflow(pi: ExtensionAPI) {
 				return;
 			}
 		} catch {
-			// stale context: carry on
+			// This context was replaced by /reload. The new extension instance starts its own timer;
+			// continuing with the old one would race its workflow and use a stale ctx.
+			return;
 		}
+		if (e.disposed || engine !== e) return;
 		try {
 			e.reload();
 			if (!e.state || e.state.status !== "active") return refreshStatus();
 			e.lock();
 			await e.tick();
+			if (e.disposed || engine !== e) return;
 			if (e.state.autoloop) await drive("loop");
 			else {
 				const ready = e.nextRunnable();
@@ -209,7 +214,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
 		} catch (error) {
 			say(ctxRef, `${PREFIX}: ${errorText(error)}`, "warning");
 		} finally {
-			schedule();
+			if (!e.disposed && engine === e) schedule();
 		}
 	};
 
@@ -283,19 +288,20 @@ export function registerWorkflow(pi: ExtensionAPI) {
 		// the engine of the reloaded extension on state.json.
 		engine?.dispose();
 		engine = undefined;
+		ctxRef = undefined;
 	});
 
 	// ---- commands --------------------------------------------------------------------------------------
 
-	const RUN_SUBS = ["start", "status", "done", "retry", "recheck", "stop", "resume"];
+	const RUN_SUBS = ["start", "status", "done", "retry", "skip", "recheck", "stop", "resume"];
 
 	pi.registerCommand("run", {
-		description: "Competition workflow: /run start <url|name> | status | done <step> | retry <step> | recheck <step> [check JSON] | stop [--now] | resume",
+		description: "Competition workflow: /run start <url|name> | status | done <step> | retry <step> | skip <submit-step> <reason> | recheck <step> [check JSON] | stop [--now] | resume",
 		getArgumentCompletions: (prefix) => {
 			const words = prefix.split(/\s+/);
 			if (words.length <= 1) return RUN_SUBS.filter((s) => s.startsWith(words[0] ?? "")).map((s) => ({ value: s, label: s }));
-			if ((words[0] === "done" || words[0] === "retry" || words[0] === "recheck") && words.length === 2 && engine?.state) {
-				const keys = engine.state.steps.filter((s) => s.status !== "done").map((s) => s.key);
+			if ((words[0] === "done" || words[0] === "retry" || words[0] === "skip" || words[0] === "recheck") && words.length === 2 && engine?.state) {
+				const keys = engine.state.steps.filter((s) => words[0] === "skip" ? s.kind === "submit" && s.status === "waiting_user" : s.status !== "done").map((s) => s.key);
 				return keys.filter((k) => k.startsWith(words[1]!)).map((k) => ({ value: `${words[0]} ${k}`, label: k }));
 			}
 			return null;
@@ -357,6 +363,16 @@ export function registerWorkflow(pi: ExtensionAPI) {
 						if (e.state?.autoloop) await continueLoop(ctx);
 						else schedule();
 						return;
+					case "skip": {
+						if (!rest[0] || rest.length < 2) return say(ctx, `${PREFIX}: usage: /run skip <waiting-submit-step> <reason>`, "warning");
+						if (driving) return say(ctx, `${PREFIX}: a step is running; wait for it to finish or /run stop --now before skipping`, "warning");
+						// Only the named waiting submission is skipped; no submitter is invoked. With autoloop on,
+						// the next round may start immediately. /autoloop off first to inspect it yourself.
+						say(ctx, `${PREFIX}: ${e.skipSubmission(rest[0], rest.slice(1).join(" "))}`);
+						if (e.state?.autoloop) await continueLoop(ctx);
+						else schedule();
+						return;
+					}
 					case "stop":
 						e.stop();
 						if (rest.includes("--now") && e.abortCurrent()) say(ctx, `${PREFIX}: stopping the agent working now; its step runs again on /run resume`);
@@ -365,7 +381,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
 					case "resume":
 						return autoloop(ctx, true, "resumed");
 					default:
-						return say(ctx, `${PREFIX}: unknown /run ${sub}. Use: /run start | status | done <step> | retry <step> | recheck <step> [check] | stop [--now] | resume`, "warning");
+						return say(ctx, `${PREFIX}: unknown /run ${sub}. Use: /run start | status | done <step> | retry <step> | skip <submit-step> <reason> | recheck <step> [check] | stop [--now] | resume`, "warning");
 				}
 			} catch (error) {
 				say(ctx, `${PREFIX}: ${errorText(error)}`, "error");

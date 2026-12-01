@@ -872,6 +872,46 @@ export class Engine {
 		return `${key}: watching again${check ? ` with ${JSON.stringify(check)}` : ""}; first check now`;
 	}
 
+	/**
+	 * Explicitly abandon a blocked submission without starting the submitter or touching the platform.
+	 * This is a user decision, never an inference from an agent's handoff. Only a waiting submit step
+	 * with a passing review may be skipped; a second invocation cannot advance the round again.
+	 */
+	skipSubmission(key: string, reason: string): string {
+		if (this.#disposed) throw new Error("this workflow instance was closed; open Pi again");
+		if (this.#busy) throw new Error(`a step is running (${this.#busy.key}); wait for it to finish before skipping`);
+		const why = reason.trim();
+		if (!why) throw new Error(`give a reason: /run skip ${key} <reason>`);
+		if (why.length > 1000) throw new Error("skip reason must be at most 1000 characters");
+		if (!this.state) throw new Error(`no step ${key} (/run status lists them)`);
+		// Another Pi window may have finished the submission since this engine loaded state. Lock
+		// first, then read the latest state and revalidate; never overwrite its completed result.
+		this.lock();
+		this.reload();
+		const s = this.state!;
+		const step = this.step(key);
+		if (!step) throw new Error(`no step ${key} (/run status lists them)`);
+		if (s.status !== "active") throw new Error(`workflow is ${s.status}; /run resume first`);
+		if (step.kind !== "submit" || step.status !== "waiting_user") throw new Error(`${key} is ${step.kind} (${step.status}); only a waiting submission can be skipped`);
+		const review = typeof step.input.reviewKey === "string" ? this.step(step.input.reviewKey) : undefined;
+		if (!review || review.kind !== "review" || review.status !== "done" || review.round !== step.round || review.result?.verdict !== "pass") {
+			throw new Error(`${key} has no passing review; refusing to skip a submission with an invalid review`);
+		}
+		// An earlier failed attempt may have left an agent-written result. It must never be recovered
+		// after a crash as an actual submission, nor mistaken for this explicit user decision.
+		this.store.staleResult(step);
+		const previous = step.result;
+		const result: Record<string, unknown> = {
+			status: "skipped", summary: `Skipped by the user: ${why}`, reason: why, source: "user",
+			...(Array.isArray(previous?.protected) ? { protected: previous.protected } : {}),
+		};
+		step.retries = 0;
+		delete step.error;
+		this.#complete(step, result);
+		this.store.save(s, "user-skip-submission", { step: key, reason: why, review: review.key });
+		return `${key}: skipped by your decision (no upload); ${s.status === "active" ? `round ${s.round} ready` : `workflow ${s.status}`}`;
+	}
+
 	/** Run a step's agent again (its earlier result is set aside). */
 	retry(key: string): string {
 		const s = this.state;

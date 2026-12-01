@@ -2,7 +2,7 @@
  * Files of a run under <repo>/.pi/competition/: state.json (atomic), journal.jsonl (append-only),
  * lock.json (one Pi process drives the run). No Pi imports.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { RunState, Step } from "./types.ts";
 
@@ -100,12 +100,15 @@ export class RunStore {
 		return this.#closed;
 	}
 
-	/** Save the whole state and journal what changed. */
+	/** Save the whole state and journal what changed, only while this Pi process owns the run. */
 	save(state: RunState, event: string, detail?: Record<string, unknown>): void {
 		if (this.#closed) return;
-		state.updatedAt = new Date(this.#now()).toISOString();
-		this.journal(event, detail);
-		writeFileAtomic(this.statePath, `${JSON.stringify(state, null, 2)}\n`);
+		this.#withLockClaim(() => {
+			if (this.readLock()?.pid !== this.#pid) throw new Error("workflow lock was lost to another Pi window; refusing to overwrite its state");
+			state.updatedAt = new Date(this.#now()).toISOString();
+			this.journal(event, detail);
+			writeFileAtomic(this.statePath, `${JSON.stringify(state, null, 2)}\n`);
+		});
 	}
 
 	journal(event: string, detail?: Record<string, unknown>): void {
@@ -152,29 +155,65 @@ export class RunStore {
 		return stale ? undefined : lock;
 	}
 
+	/**
+	 * Serialise lock reads/writes across processes. An atomic mkdir claim guards the whole
+	 * read-check-write operation, including stale-lock takeover and release (not just the write).
+	 * The claim is held for a synchronous few milliseconds, not for the lifetime of the run.
+	 */
+	#withLockClaim<T>(action: () => T): T {
+		mkdirSync(this.dir, { recursive: true });
+		const claim = this.path("lock.claim");
+		let claimed = false;
+		for (let attempt = 0; attempt < 20; attempt++) {
+			try {
+				mkdirSync(claim); // exclusive even when two Pi processes acquire at the same time
+				claimed = true;
+				break;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+				// Never remove somebody else's claim: even an old claim could be replaced between
+				// inspecting and deleting it. Fail closed if a crash left one behind.
+				const until = Date.now() + 10;
+				while (Date.now() < until) { /* another process is finishing its lock operation */ }
+			}
+		}
+		if (!claimed) throw new Error("workflow lock is being changed by another Pi window; if it stays stuck after closing all Pi windows for this project, remove .pi/competition/lock.claim (not state.json) and retry");
+		try {
+			return action();
+		} finally {
+			rmSync(claim, { recursive: true, force: true });
+		}
+	}
+
 	/** Take the lock unless another live process holds it. Returns the holder when refused. */
 	acquire(): { ok: true; tookOverFrom?: number } | { ok: false; holder: LockInfo } {
-		const holder = this.lockHolder();
-		if (holder) return { ok: false, holder };
-		const previous = this.readLock();
-		const mine = previous?.pid === this.#pid;
-		writeFileAtomic(this.path("lock.json"), JSON.stringify({ pid: this.#pid, startedAt: mine ? previous!.startedAt : new Date(this.#now()).toISOString(), heartbeat: this.#now() }));
-		return previous && !mine ? { ok: true, tookOverFrom: previous.pid } : { ok: true };
+		return this.#withLockClaim(() => {
+			const holder = this.lockHolder();
+			if (holder) return { ok: false, holder };
+			const previous = this.readLock();
+			const mine = previous?.pid === this.#pid;
+			writeFileAtomic(this.path("lock.json"), JSON.stringify({ pid: this.#pid, startedAt: mine ? previous!.startedAt : new Date(this.#now()).toISOString(), heartbeat: this.#now() }));
+			return previous && !mine ? { ok: true, tookOverFrom: previous.pid } : { ok: true };
+		});
 	}
 
 	heartbeat(): void {
-		const lock = this.readLock();
-		if (lock?.pid === this.#pid) writeFileAtomic(this.path("lock.json"), JSON.stringify({ ...lock, heartbeat: this.#now() }));
+		this.#withLockClaim(() => {
+			const lock = this.readLock();
+			if (lock?.pid === this.#pid) writeFileAtomic(this.path("lock.json"), JSON.stringify({ ...lock, heartbeat: this.#now() }));
+		});
 	}
 
 	release(): void {
-		const lock = this.readLock();
-		if (lock?.pid === this.#pid) {
-			try {
-				unlinkSync(this.path("lock.json"));
-			} catch {
-				// already gone
+		this.#withLockClaim(() => {
+			const lock = this.readLock();
+			if (lock?.pid === this.#pid) {
+				try {
+					unlinkSync(this.path("lock.json"));
+				} catch {
+					// already gone
+				}
 			}
-		}
+		});
 	}
 }

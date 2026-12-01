@@ -537,6 +537,75 @@ test("Zindi submission uses browser/API autonomously; an access blocker resumes 
 	} finally { h.cleanup(); }
 });
 
+test("/run skip: only a waiting, reviewed submission; no submitter run, no upload, durable single round transition", async () => {
+	let calls = 0;
+	const h = harness({ ...happy,
+		train: () => ({ summary: "trained", status: "completed", location: "ssh" }),
+		submit: () => { calls++; return { summary: "login blocked", status: "needs_user", message: "Sign in to the platform" }; },
+	});
+	try {
+		await h.engine.start({ name: "Zindi", platform: "zindi", adopt: false });
+		await runUntil(h, () => h.engine.step("r1.submit")?.status === "waiting_user");
+		const before = h.tasks.length;
+		assert.equal(calls, 1);
+		assert.throws(() => h.engine.skipSubmission("r1.submit", "  "), /give a reason/);
+		assert.throws(() => h.engine.skipSubmission("r1.review", "duplicate"), /only a waiting submission/);
+		assert.throws(() => h.engine.skipSubmission("r1.submit", "x".repeat(1001)), /at most 1000/);
+		assert.equal(h.engine.state!.round, 1);
+		const out = h.engine.skipSubmission("r1.submit", "Exact duplicate of scored entry; conserve today's quota");
+		assert.match(out, /no upload/);
+		assert.equal(h.tasks.length, before, "skip never runs an agent");
+		assert.equal(h.engine.step("r1.submit")!.status, "done");
+		assert.equal(h.engine.step("r1.submit")!.result!.status, "skipped");
+		assert.equal(h.engine.step("r1.submit")!.result!.source, "user");
+		assert.equal(h.engine.step("r1.report"), undefined);
+		assert.equal(h.engine.state!.best, undefined, "no score invented");
+		assert.equal(h.engine.state!.round, 2);
+		assert.equal(h.engine.state!.noImprovement, 1);
+		assert.equal(h.engine.step("r2.plan")!.status, "pending");
+		assert.equal(existsSync(join(h.dir, ".pi", "competition", "results", "r1.submit.json")), false, "old agent result cannot be recovered");
+		assert.match(readFileSync(join(h.dir, ".pi", "competition", "journal.jsonl"), "utf8"), /"event":"user-skip-submission".*"reason":"Exact duplicate of scored entry/);
+		h.reopen();
+		assert.equal(h.engine.step("r1.submit")!.result!.status, "skipped");
+		assert.equal(h.engine.state!.round, 2);
+		assert.throws(() => h.engine.skipSubmission("r1.submit", "again"), /only a waiting submission/);
+		assert.equal(h.engine.state!.round, 2, "no duplicate round advancement");
+	} finally { h.cleanup(); }
+});
+
+test("/run skip rejects a waiting submission whose review no longer passes, and a stopped workflow", async () => {
+	const h = harness({ ...happy, train: () => ({ summary: "done", status: "completed", location: "ssh" }), submit: () => ({ summary: "blocked", status: "needs_user", message: "Sign in" }) });
+	try {
+		await h.engine.start({ name: "Zindi", platform: "zindi", adopt: false });
+		await runUntil(h, () => h.engine.step("r1.submit")?.status === "waiting_user");
+		const review = h.engine.step(String(h.engine.step("r1.submit")!.input.reviewKey))!;
+		review.result = { ...review.result, verdict: "fail" };
+		h.engine.store.save(h.engine.state!, "test-invalid-review");
+		assert.throws(() => h.engine.skipSubmission("r1.submit", "duplicate"), /no passing review/);
+		assert.equal(h.engine.state!.round, 1);
+		review.result = { ...review.result, verdict: "pass" };
+		h.engine.store.save(h.engine.state!, "test-restored-review");
+		h.engine.stop();
+		assert.throws(() => h.engine.skipSubmission("r1.submit", "duplicate"), /workflow is stopped/);
+	} finally { h.cleanup(); }
+});
+
+test("/run skip cannot overwrite a submission finished by a different Pi window after this instance loaded state", async () => {
+	const h = harness({ ...happy, train: () => ({ summary: "done", status: "completed", location: "ssh" }), submit: () => ({ summary: "blocked", status: "needs_user", message: "Sign in" }) });
+	try {
+		await h.engine.start({ name: "Zindi", platform: "zindi", adopt: false });
+		await runUntil(h, () => h.engine.step("r1.submit")?.status === "waiting_user");
+		const other = new Engine({ projectDir: h.dir, runAgent: async () => ({ status: "done", output: "" }), exec: async () => ({ code: 0, stdout: "", stderr: "" }), now: () => new Date(h.now()), pid: 999, isAlive: () => true });
+		assert.equal(other.step("r1.submit")!.status, "waiting_user", "the other window has a stale snapshot");
+		h.engine.skipSubmission("r1.submit", "duplicate");
+		h.engine.store.release(); // The first Pi window exits; the second can acquire its lock.
+		assert.throws(() => other.skipSubmission("r1.submit", "do it again"), /only a waiting submission/);
+		assert.equal(other.state!.round, 2);
+		assert.equal(other.step("r1.submit")!.result!.status, "skipped");
+		assert.equal(JSON.parse(readFileSync(join(h.dir, ".pi", "competition", "state.json"), "utf8")).round, 2);
+	} finally { h.cleanup(); }
+});
+
 for (const codeCompetition of [false, true]) test(`Kaggle submission instructions match file/notebook format (code=${codeCompetition})`, async () => {
 	const h = harness({ ...happy,
 		scout: () => ({ ...SCOUT, codeCompetition }),
@@ -811,11 +880,12 @@ test("one Pi process drives a run: another live process is refused; a dead one i
 	const h = harness(happy);
 	try {
 		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
-		const other = new Engine({ projectDir: h.dir, runAgent: async () => ({ status: "done", output: "" }), exec: async () => ({ code: 0, stdout: "", stderr: "" }), pid: 999, isAlive: () => true });
+		const other = new Engine({ projectDir: h.dir, runAgent: async () => ({ status: "done", output: "" }), exec: async () => ({ code: 0, stdout: "", stderr: "" }), now: () => new Date(h.now()), pid: 999, isAlive: () => true });
 		await assert.rejects(other.runOne(), /another Pi window \(pid 4242\) is running this workflow/);
-		const taker = new Engine({ projectDir: h.dir, runAgent: async () => ({ status: "done", output: "" }), exec: async () => ({ code: 0, stdout: "", stderr: "" }), pid: 999, isAlive: (pid) => pid !== 4242 });
+		const taker = new Engine({ projectDir: h.dir, runAgent: async () => ({ status: "done", output: "" }), exec: async () => ({ code: 0, stdout: "", stderr: "" }), now: () => new Date(h.now()), pid: 999, isAlive: (pid) => pid !== 4242 });
 		taker.lock();
 		assert.equal(taker.store.readLock()!.pid, 999);
+		assert.throws(() => h.engine.store.save(h.engine.state!, "stale-writer"), /workflow lock was lost/);
 	} finally {
 		h.cleanup();
 	}

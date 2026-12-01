@@ -75,7 +75,7 @@ const answer = (key) => {
 	if (key.includes(".train")) return { summary: "notebook ready", status: "needs_user", location: "colab", message: "Upload colab/r1.ipynb, fill the placeholders, run it, put the zip in .pi/competition/runs/" };
 	if (key.includes(".collect")) return { summary: "files verified", status: "ok", localPath: ".pi/competition/runs/r1", cv: 0.79, cleanup: { done: true, remaining: [] } };
 	if (key.includes(".review")) return { summary: "sound", verdict: "pass" };
-	if (key.includes(".submit")) return { summary: "submitted", status: "scored", lb: 0.8, rank: 2, top1: 0.85 };
+	if (key.includes(".submit")) return process.env.FAKE_SUBMIT_BLOCK ? { summary: "login blocked", status: "needs_user", message: "Sign in to the platform" } : { summary: "submitted", status: "scored", lb: 0.8, rank: 2, top1: 0.85 };
 	return { summary: "checked", important: false };
 };
 export default function (pi) {
@@ -399,6 +399,21 @@ try {
 		if (checks.some(([, ok]) => !ok)) console.log(`  (${seconds.toFixed(1)}s) notes:\n${notes.map((n) => `    ${n.slice(0, 160)}`).join("\n")}\n  r3.train: ${JSON.stringify(train)}`);
 		console.log();
 	}
+
+	// No platform client is present: fake submitter returns needs_user. The explicit skip must not
+	// invoke the submitter again, write a score, or consume a submission (real Pi command path).
+	env.FAKE_SUBMIT_BLOCK = "1";
+	await scenario("21. Resume then reach a blocked submission", ["+fake-agents", "--approve", "-p", "/run resume", "/run done r3.train"], (out) => [
+		["r3.submit needs user", state().steps.find((s) => s.key === "r3.submit")?.status === "waiting_user" && /r3\.submit needs you/.test(out)],
+	]);
+	const beforeSkip = agentCalls().length;
+	await scenario("22. /run skip r3.submit: the user declines the upload; next round runs without submitter", ["+fake-agents", "--approve", "-p", "/run skip r3.submit Exact duplicate of a previously scored entry"], (out) => [
+		["explicit decision recorded", /r3\.submit: skipped by your decision \(no upload\)/.test(out) && state().steps.find((s) => s.key === "r3.submit")?.result?.source === "user"],
+		["no submitter ran", !agentCalls().slice(beforeSkip).some((s) => s === "submitter:r3.submit")],
+		["next round planned", state().round === 4 && state().steps.find((s) => s.key === "r4.plan")?.status === "done"],
+		["best score unchanged", state().best?.lb === 0.8],
+		["journal has the reason", /"event":"user-skip-submission".*"reason":"Exact duplicate/.test(readFileSync(join(workflowDir, "journal.jsonl"), "utf8"))],
+	]);
 } finally {
 	server.close();
 	if (KEEP) console.log(`Kept: ${root}`);

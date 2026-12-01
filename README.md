@@ -64,7 +64,7 @@ pi install git:github.com/NguyenTheMinhDuc2305/competition-package
 pi update --extensions
 
 # Optional: pin released versions (e.g. to keep one version during a competition)
-pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.14
+pi install git:github.com/NguyenTheMinhDuc2305/competition-package@v0.3.15
 
 # Check
 pi list
@@ -121,6 +121,7 @@ Start Pi again afterwards. Pi treats a tagged and an untagged install of one rep
 | Train on Colab when asked | Open the notebook the trainer prepared (path in the message), fill the placeholders (`MINIO_*`, `GITHUB_TOKEN`, `WANDB_API_KEY`), run it, put the results zip where the instructions say, then `/run done <step>` |
 | Continue after fixing a problem it asked you about | `/run done <step>` (e.g. after a manual cleanup or download) |
 | Run a step's agent again | `/run retry <step>` |
+| Decline a duplicate or unwanted submission | `/run skip <waiting-submit-step> <reason>` (no upload; records the decision and advances the round) |
 | Change how an agent works | Edit its file in `.pi/agents/` (e.g. `planner.md`); it applies from its next step |
 | Change an agent's model | `/agent-model <agent> [provider/model[:thinking]]` |
 | Close Pi | Just close it. Nothing runs while Pi is closed; when you start it again in this folder, overdue checks run at once and, with autoloop on, the workflow continues |
@@ -160,6 +161,7 @@ Each agent's full session is in the file `/agents` lists; open it with `pi --ses
 | `/autoloop [on\|off]` | Run steps by itself until something must wait or needs you |
 | `/run done <step>` | You did what a waiting step asked |
 | `/run retry <step>` | Run a step's agent again (its earlier result is set aside) |
+| `/run skip <step> <reason>` | Explicitly skip **only a waiting submission after a passing review**; no submitter runs and no upload is attempted by this command. Records the user's reason, closes this round without a score, and prepares the next one. With autoloop on, the next round may start immediately; use `/autoloop off` first if you want to inspect it. Do not use `/run retry` plus a handoff note to request a skip; an agent may still submit. Check the platform's submission history if an earlier attempt might already have uploaded |
 | `/run recheck <step> [check]` | Watch a waiting job (training, submission) again: errors reset, first check now; nothing runs again. Optional new check as JSON, e.g. `'{"kind":"command","command":"bash .pi/competition/check.sh"}'` |
 | `/run stop [--now]` | Stop (`--now` also stops the agent working now) |
 | `/run resume` | Continue a stopped workflow (turns autoloop on) |

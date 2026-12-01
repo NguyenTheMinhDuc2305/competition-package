@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.15]
+
+- Added `/run skip <waiting-submit-step> <reason>` for an explicit user decision to forgo an already reviewed submission (e.g. an exact duplicate). Only an active workflow, a waiting submission and its passing review are accepted; the submitter does not run, no upload is attempted and no score is invented. The reason and review are journaled; the old agent result is set aside, the step is completed once and the next round is prepared. A repeat cannot advance another round. With autoloop on, the next round runs immediately (use `/autoloop off` first if desired). Earlier uncertain uploads still require checking platform history separately.
+- Fixed: a timer waking after `/reload` no longer continues on a stale Pi context; the replacement extension starts its own timer. The old context reference is cleared on shutdown.
+- Lock acquisition, heartbeat and release now serialize their read/check/write with an atomic filesystem claim, so two Pi windows cannot both acquire the same workflow at once. An orphaned claim left by a crash is not removed automatically: after closing all Pi windows for the project, remove `.pi/competition/lock.claim` (not `state.json`) and retry.
+- Tests: user skip on an actual waiting submission, guards, restart/journal/idempotency, a real two-process lock race and fail-closed orphan check, and real-Pi E2E with a fake blocked submitter. No live submissions.
+
 ## [0.3.14]
 
 - Fixed: when every account of the model's pool was at its limit (custom-multi-account-package: `quota exceeded or unavailable on every account of pool …`), each try counted as a failed attempt, and after `maxStepRetries` the step asked the user although the accounts said when they would be usable again. The step now waits until the first account is usable (from the message, +30 s; between 1 minute and 6 hours), not counted as a failure, however often. Only when no account gives a time (e.g. none logged in) is it a failure. A step parked by an earlier version for this reason runs again by itself.

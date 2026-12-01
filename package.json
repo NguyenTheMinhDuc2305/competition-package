@@ -1,6 +1,6 @@
 {
   "name": "custom-competition-package",
-  "version": "0.3.14",
+  "version": "0.3.15",
   "description": "Durable multi-agent competition workflow for Pi: scout, researcher, critic, planner, solver, trainer, reviewer, submitter in resumable rounds toward rank 1; /init copies the agents into your repo",
   "type": "module",
   "license": "MIT",
