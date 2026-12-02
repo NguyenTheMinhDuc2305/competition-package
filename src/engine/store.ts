@@ -123,6 +123,16 @@ export class RunStore {
 		return this.path("results", `${step.key}.json`);
 	}
 
+	/** Fence both session updates and stale-conversation tombstones to the original owner. */
+	writeAgySession(text: string): void {
+		this.#withOwnership(() => writeFileAtomic(this.path("agy-session.json"), text));
+	}
+
+	/** Only the owning engine publishes a validated CLI reviewer response. */
+	writeResult(step: Step, result: Record<string, unknown>): void {
+		this.#withOwnership(() => writeFileAtomic(this.resultPath(step), `${JSON.stringify(result, null, 2)}\n`));
+	}
+
 	readResult(step: Step): { value?: Record<string, unknown>; error?: string } {
 		const path = this.resultPath(step);
 		if (!existsSync(path)) return { error: `no result file at ${path}` };
@@ -240,9 +250,9 @@ export class RunStore {
 	}
 
 	heartbeat(): void {
-		this.#withLockClaim(() => {
-			const lock = this.readLock();
-			if (lock?.pid === this.#pid) writeFileAtomic(this.path("lock.json"), JSON.stringify({ ...lock, heartbeat: this.#now() }));
+		this.#withOwnership(() => {
+			const lock = this.readLock()!;
+			writeFileAtomic(this.path("lock.json"), JSON.stringify({ ...lock, heartbeat: this.#now() }));
 		});
 	}
 

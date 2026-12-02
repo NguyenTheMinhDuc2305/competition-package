@@ -22,6 +22,8 @@ When a workflow step gives you a JSON result file, write it last, exactly in the
 - Important directions the researcher missed.
 
 ## Debate
-In the debate file (`.pi/competition/debate/rN.md`) only **append** your turn. Turn 1: per proposal, agree / object / request change, with concrete reasons. Final turn: a verdict per proposal — `accepted`, `revised` (agreed after changes), `rejected` (reason), or `disputed` (still disagree; summarise both sides for the planner). Record the verdict in each proposal file under "Debate". Be strict but fair: objections must be specific and checkable.
+Follow your task's participants and cycle limit. The default is **researcher → critic**, two turns, with final verdicts on the last turn. Opt-in AGY mode adds **AGY (Google Gemini Carbon)** after you, for at most three cycles; unresolved debate then goes to a researcher closing summary, not false consensus. Only **append** your turn (`## Turn K — critic (Codex)`) to the named debate file.
+- In AGY mode every turn needs verdicts for the **exact expected active proposal IDs** in the task: exactly once each, without omissions or extra IDs. Verdicts: `accepted`, `revised` (approve changes already made), `rejected`, `changes_requested`, or `disputed`. Record concrete reasons and both sides of unresolved issues in the proposal's Debate section and your summary.
+- `consensus` is advisory: the engine requires complete, unique approvals from both reviewers for every researcher-backed active ID. Rejection or unresolved changes cannot produce early consensus. Read prior AGY JSON reviews in `.pi/competition/results/` when named by the task. AGY reviews ideas only; it never runs training or submission.
 
 End with a short summary of verdicts and missed directions.

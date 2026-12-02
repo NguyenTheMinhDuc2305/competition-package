@@ -20,9 +20,10 @@ import { type ExtensionAPI, type ExtensionContext, getAgentDir, getShellConfig, 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { hasEarlierWork, scanProject } from "../src/adopt.ts";
+import { runAgy } from "../src/engine/agy.ts";
 import { type CheckShell, defaultExec, parseCheck } from "../src/engine/checkers.ts";
 import { HEARTBEAT_MS } from "../src/engine/store.ts";
-import { type AgentRun, Engine } from "../src/workflow/engine.ts";
+import { type AgentRun, type AgentRunHooks, Engine } from "../src/workflow/engine.ts";
 import { clock, type LiveView, renderLive, STEP_TITLES } from "../src/workflow/live.ts";
 import { parseStartArgs } from "../src/workflow/start-args.ts";
 
@@ -105,9 +106,30 @@ export function registerWorkflow(pi: ExtensionAPI) {
 		}
 	};
 
-	/** Run one agent through custom-pi-subagent-package, with the live panel while it works. */
-	const runAgent = (agent: string, task: string, signal?: AbortSignal): Promise<AgentRun> =>
-		new Promise((resolve) => {
+	/** Run one agent through custom-pi-subagent-package (or headless `agy` CLI for `agy`), with the live panel. */
+	const runAgent = (agent: string, task: string, signal?: AbortSignal, hooks?: AgentRunHooks): Promise<AgentRun> => {
+		const forwardProgress = (key: string | undefined) => (view: LiveView) => {
+			if (live && live.step.key === key) {
+				live.view = view;
+				renderPanel();
+			}
+			const last = view.items?.at(-1);
+			const what = last?.kind === "tool" ? last.summary : undefined;
+			if (key) setStatus(`🏁 ${key} · ${agent}${what ? ` · ${what.slice(0, 40)}` : ""}`);
+		};
+		if (agent === "agy") {
+			openPanel(agent);
+			const key = engine?.busy?.key;
+			return runAgy({
+				projectDir: ctxRef?.cwd ?? process.cwd(),
+				task,
+				model: engine?.config.agyModel,
+				signal,
+				onProgress: forwardProgress(key),
+				...(hooks?.writeSession ? { writeSession: hooks.writeSession } : {}),
+			}).finally(() => closePanel());
+		}
+		return new Promise((resolve) => {
 			if (!pi.getAllTools().some((t) => t.name === "subagent")) {
 				resolve({ status: "failed", output: "", error: "custom-pi-subagent-package is not loaded" });
 				return;
@@ -118,21 +140,14 @@ export function registerWorkflow(pi: ExtensionAPI) {
 				agent,
 				task,
 				signal,
-				onProgress: (view: LiveView) => {
-					if (live && live.step.key === key) {
-						live.view = view;
-						renderPanel();
-					}
-					const last = view.items?.at(-1);
-					const what = last?.kind === "tool" ? last.summary : undefined;
-					if (key) setStatus(`🏁 ${key} · ${agent}${what ? ` · ${what.slice(0, 40)}` : ""}`);
-				},
+				onProgress: forwardProgress(key),
 				reply: (r: AgentRun) => {
 					closePanel();
 					resolve(r);
 				},
 			});
 		});
+	};
 
 	/**
 	 * The bash Pi's bash tool uses (settings `shellPath`, else Git Bash on Windows): `command` checks run
@@ -165,7 +180,15 @@ export function registerWorkflow(pi: ExtensionAPI) {
 
 	const startHeartbeat = () => {
 		if (heartbeat) return;
-		heartbeat = setInterval(() => engine?.store.heartbeat(), HEARTBEAT_MS);
+		heartbeat = setInterval(() => {
+			try {
+				engine?.store.heartbeat();
+			} catch (error) {
+				// Fail closed: an unhealthy/lost lock must not leave a background agent alive.
+				say(ctxRef, `${PREFIX}: heartbeat failed; stopping this instance: ${errorText(error)}`, "error");
+				shutdown();
+			}
+		}, HEARTBEAT_MS);
 		heartbeat.unref?.();
 	};
 
@@ -175,7 +198,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
 		timer = undefined;
 		const e = engine;
 		const at = e?.nextWakeAt();
-		if (!e || at === undefined) return refreshStatus();
+		if (!e || e.disposed || at === undefined) return refreshStatus();
 		const delay = Math.min(Math.max(at - Date.now(), 1000), MAX_TIMER_MS);
 		timer = setTimeout(() => void wake(), delay);
 		timer.unref?.();
@@ -276,20 +299,24 @@ export function registerWorkflow(pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("session_shutdown", () => {
+	const shutdown = () => {
 		closePanel();
 		if (timer) clearTimeout(timer);
 		if (heartbeat) clearInterval(heartbeat);
 		timer = heartbeat = undefined;
 		// A step running now stays "running" in state.json and runs again next time (durable).
-		engine?.store.release();
-		// Reload or exit: stop this engine and its agent for good. Otherwise the running agent outlives
-		// the reload, keeps its session locked, and this engine carries on with a stale ctx, racing
-		// the engine of the reloaded extension on state.json.
-		engine?.dispose();
-		engine = undefined;
-		ctxRef = undefined;
-	});
+		try {
+			engine?.store.release();
+		} catch (error) {
+			say(ctxRef, `${PREFIX}: could not release workflow lock: ${errorText(error)}`, "warning");
+		} finally {
+			// Always abort the runner and close the store, even if lock release failed.
+			engine?.dispose();
+			engine = undefined;
+			ctxRef = undefined;
+		}
+	};
+	pi.on("session_shutdown", shutdown);
 
 	// ---- commands --------------------------------------------------------------------------------------
 

@@ -16,8 +16,9 @@ export type StepKind =
 	| "scout" // round 0: competition page, data, docs/Overview.md, docs/Data.md
 	| "adopt-scout" // adopting a running competition: docs from existing work
 	| "adopt-research" // adopting: rebuild proposals from past experiments
-	| "research" // debate turn of the researcher
-	| "critic" // debate turn of the critic
+	| "research" // debate turn of the researcher (Anthropic) — or final synthesis after max turns
+	| "critic" // debate turn of the critic (OpenAI Codex)
+	| "agy" // debate turn of Google Antigravity CLI headless (Gemini Carbon)
 	| "plan"
 	| "solve"
 	| "train" // launch training

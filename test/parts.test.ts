@@ -86,9 +86,14 @@ test("results: every step kind has a schema, and the contracts are enforced", ()
 	const lazyTrain = validateResult("train", { summary: "s", status: "launched", location: "ssh", check: { kind: "agent" } });
 	assert.ok(!lazyTrain.ok && /needs a job check/.test(lazyTrain.error), "a launched training must be checked by a job checker");
 	assert.ok(validateResult("train", { summary: "s", status: "needs_user", location: "colab", message: "run it" }).ok);
-	const finalCritic = validateResult("critic", { summary: "s" }, { final: true });
-	assert.ok(!finalCritic.ok && /required on the final turn/.test(finalCritic.error));
-	assert.ok(validateResult("critic", { summary: "s" }, { final: false }).ok);
+	assert.ok(validateResult("critic", { summary: "s" }).ok, "legacy nonfinal result");
+	assert.ok(!validateResult("critic", { summary: "s" }, { final: true }).ok);
+	const noVerdicts = validateResult("critic", { summary: "s" }, { agyEnabled: true });
+	assert.ok(!noVerdicts.ok && /verdicts/.test(noVerdicts.error));
+	const badConsensus = validateResult("agy", { summary: "s", verdicts: [{ proposal: "p1", verdict: "changes_requested" }], consensus: true });
+	assert.ok(badConsensus.ok, "contradictory advisory flag cannot override engine-computed consensus");
+	assert.ok(validateResult("critic", { summary: "s", verdicts: [{ proposal: "p1", verdict: "changes_requested" }], consensus: false }).ok);
+	assert.ok(validateResult("agy", { summary: "s", verdicts: [{ proposal: "p1", verdict: "accepted" }], consensus: true }).ok);
 	const scored = validateResult("submit", { summary: "s", status: "scored" });
 	assert.ok(!scored.ok && /lb is required/.test(scored.error));
 	assert.ok(validateResult("submit", { summary: "blocked", status: "needs_user", message: "Reconnect BrowserMCP" }).ok);
@@ -102,9 +107,17 @@ test("workflow.json: defaults, valid overrides, invalid values reported", () => 
 	try {
 		const path = join(dir, "workflow.json");
 		assert.deepEqual(loadConfig(path).config, DEFAULT_CONFIG);
-		writeFileSync(path, JSON.stringify({ debateTurns: 3, discussionCheckHours: -1, stopAtRank1: "yes" }));
+		assert.equal(DEFAULT_CONFIG.debateTurns, 2);
+		assert.equal(DEFAULT_CONFIG.agyEnabled, false);
+		writeFileSync(path, JSON.stringify({ agyEnabled: true }));
+		assert.equal(loadConfig(path).config.debateTurns, 3);
+		writeFileSync(path, JSON.stringify({ agyEnabled: true, debateTurns: 6 }));
+		assert.equal(loadConfig(path).config.debateTurns, 3);
+		assert.equal(DEFAULT_CONFIG.agyModel, "gemini-4-carbon-high");
+		writeFileSync(path, JSON.stringify({ debateTurns: 2, agyModel: "gemini-4-carbon-medium", discussionCheckHours: -1, stopAtRank1: "yes" }));
 		const { config, problems } = loadConfig(path);
-		assert.equal(config.debateTurns, 3);
+		assert.equal(config.debateTurns, 2);
+		assert.equal(config.agyModel, "gemini-4-carbon-medium");
 		assert.equal(config.discussionCheckHours, DEFAULT_CONFIG.discussionCheckHours);
 		assert.equal(problems.length, 2);
 	} finally {
@@ -174,7 +187,12 @@ test("a Kaggle check names the key it was launched with: only the name is stored
 
 test("the kaggle CLI is found in KAGGLE_CLI, the project's virtualenv, PATH or an install folder; a missing command says so", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "competition-kaggle-"));
+	const originalHome = process.env.HOME;
+	const originalProfile = process.env.USERPROFILE;
 	try {
+		// findKaggle also consults os.homedir(), independently of its explicit env.
+		// Keep real Anaconda/Miniconda installations out of this discovery fixture.
+		process.env.HOME = process.env.USERPROFILE = dir;
 		const win = process.platform === "win32";
 		const exe = win ? "kaggle.exe" : "kaggle";
 		const bin = join(dir, ".venv", win ? "Scripts" : "bin");
@@ -218,6 +236,10 @@ test("the kaggle CLI is found in KAGGLE_CLI, the project's virtualenv, PATH or a
 			assert.doesNotMatch(refused.stdout, /injected/);
 		}
 	} finally {
+		if (originalHome === undefined) delete process.env.HOME;
+		else process.env.HOME = originalHome;
+		if (originalProfile === undefined) delete process.env.USERPROFILE;
+		else process.env.USERPROFILE = originalProfile;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

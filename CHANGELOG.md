@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.18]
+
+- Added opt-in AGY ideas review (`agyEnabled: false` by default), preserving legacy two-party counts and old critic JSON. Enabled debates snapshot mode/count, run researcher → critic → AGY for at most three cycles, and pass exact active proposal IDs including adoption handoffs.
+- AGY-enabled critic/AGY reviews must cover exactly the expected active proposal IDs once each. Duplicate, missing, unknown or malformed IDs fail validation and retry the same review for repair, without consuming a new debate cycle; researcher/adoption IDs must be unique nonempty strings. Empty active sets are allowed but cannot yield consensus. Legacy critic contracts remain compatible.
+- Consensus is computed from complete, unique approvals for the active proposal set, never a flag alone. Exhausted cycles produce a researcher closing summary preserving disagreements before planning.
+- AGY receives inline review evidence and returns JSON; only the owning engine validates and atomically publishes canonical results. Failed/aborted runs cannot advance. AGY quota retries are timed and bounded; recovery still requires fresh token/evidence, with no implicit skip. Existing training/submission recovery gates remain intact.
+- AGY review evidence includes the competition deadline and allowlisted planning settings. Optional bounded `planning-constraints.json` supplies numeric resource limits, location enums and availability hours; raw `resources.md` and arbitrary fields are never shared.
+- Windows launches the reviewer suspended into a kill-on-close Job Object before resuming it; normal exit, cancellation and parent Pi death terminate descendants, including detached children. Parent liveness is checked before launch. POSIX cleans a private process group; deliberately detached descendants can escape that group. Cleanup waits are bounded.
+- An exclusive durable `agy-process-lease.json` prevents overlapping turns through reload/cleanup windows. Unconfirmed cleanup retains the lease, `agy-process-unresolved.json` and an in-memory guard, immediately asks the user, and never auto-retries. After verifying no orphan remains, remove both files, restart Pi and explicitly retry. Session updates/tombstones are fenced to the original engine owner.
+- The CLI receives a neutral temporary cwd, an environment allowlist and one stream-JSON stdin prompt (`--print=` initially, explicit conversation ID on resume). These controls and the read-only reviewer instructions are not an OS-enforced read-only sandbox. A real CLI 1.5.22 two-turn smoke test (new conversation and saved-ID resume) passed; no live training or submission is part of that check.
+- Shutdown disposes/aborts the engine even when releasing the lock fails. Heartbeat errors fail closed instead of leaving background agents alive.
+- Added opt-in/legacy, multi-cycle, contradictory/incomplete verdict, snapshot, adoption, publication fencing and quota regressions, plus fake-CLI E2E coverage. Read-only reviewing is an instruction, not an OS isolation guarantee.
+- Adoption no longer inherits an unrelated parent repository's Git history. Kaggle discovery tests isolate their home directories from locally installed Anaconda/Python CLIs.
+
 ## [0.3.17]
 
 - Recovery hardening: idle user actions acquire the workflow lock and reload authoritative state before resolving steps; actions cannot replace an outstanding check's snapshot. Stop/autoloop during an agent run retain its shared state. Result/evidence archiving is ownership-checked inside the lock claim, and late agent/check replies are rejected after takeover.

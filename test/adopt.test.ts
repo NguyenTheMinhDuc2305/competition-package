@@ -74,6 +74,12 @@ test("git history is summarised when the repository has commits", () => {
 		assert.equal(inv.git?.commits, 2);
 		assert.ok(inv.git?.lastCommit);
 		assert.equal(hasEarlierWork(inv), false, "commits alone are not competition work");
+
+		// A subfolder without its own .git does not inherit the parent repository's git history.
+		const sub = join(dir, "sub-project");
+		mkdirSync(sub, { recursive: true });
+		put(sub, "README.md", "# Child");
+		assert.equal(scanProject(sub).git, undefined, "parent .git is ignored");
 	});
 });
 

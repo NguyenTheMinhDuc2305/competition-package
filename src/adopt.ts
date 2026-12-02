@@ -39,6 +39,7 @@ const MAX_LISTED = 200;
 const isSubmission = (name: string) => /submission/i.test(name) && /\.(csv|zip|json|parquet|txt)$/i.test(name);
 
 function gitInfo(dir: string): Inventory["git"] {
+	if (!existsSync(join(dir, ".git"))) return undefined;
 	const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }).trim();
 	try {
 		const commits = Number(git("rev-list", "--count", "HEAD"));

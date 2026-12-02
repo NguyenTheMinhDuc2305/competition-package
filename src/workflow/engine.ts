@@ -26,14 +26,21 @@ import { validateResult } from "./results.ts";
 import { clock, elapsed } from "./live.ts";
 import { buildTask } from "./tasks.ts";
 import { verifiedFailedCollection } from "./collection.ts";
+import { approvesAll, parseAgyResult, reviewContext } from "./debate.ts";
 
 export interface AgentRun {
 	status: "done" | "failed" | "aborted";
 	output: string;
 	error?: string;
 	model?: string;
+	/** Process containment could not confirm cleanup; never retry automatically. */
+	cleanupFailed?: boolean;
 }
-export type AgentRunner = (agent: string, task: string, signal?: AbortSignal) => Promise<AgentRun>;
+export interface AgentRunHooks {
+	/** Session metadata writes, fenced to the engine/store that started this run. */
+	writeSession?: (text: string) => void;
+}
+export type AgentRunner = (agent: string, task: string, signal?: AbortSignal, hooks?: AgentRunHooks) => Promise<AgentRun>;
 export type Log = (message: string, level?: "info" | "warning" | "error") => void;
 
 export interface EngineDeps {
@@ -55,6 +62,7 @@ export const AGENT_OF: Record<StepKind, string> = {
 	"adopt-research": "researcher",
 	research: "researcher",
 	critic: "critic",
+	agy: "agy",
 	plan: "planner",
 	solve: "solver",
 	train: "trainer",
@@ -194,7 +202,11 @@ export class Engine {
 	async #collectAdoptFacts(): Promise<void> {
 		const c = this.state!.competition;
 		const lines = ["# Facts collected by the workflow (code, not a model)", ""];
-		const git = await this.#deps.exec("git", ["log", "-n", "200", "--date=iso", "--pretty=format:%h %ad %s"], { timeoutMs: 20_000 });
+		const git = await this.#deps.exec("git", ["log", "-n", "200", "--date=iso", "--pretty=format:%h %ad %s"], {
+			timeoutMs: 20_000,
+			cwd: this.#deps.projectDir,
+			env: { ...process.env, GIT_CEILING_DIRECTORIES: join(this.#deps.projectDir, "..") },
+		});
 		lines.push("## Git history (newest first, up to 200)", "", git.code === 0 && git.stdout.trim() ? ["```", git.stdout.trim(), "```"].join("\n") : "not available", "");
 		if (c.platform === "kaggle" && c.slug) {
 			const subs = await this.#deps.exec("kaggle", ["competitions", "submissions", "-c", c.slug, "--csv"], { timeoutMs: 60_000 });
@@ -331,7 +343,7 @@ export class Engine {
 		const s = this.state!;
 		const interrupted = step.status === "running";
 		this.#ensureQuotaRecovery(step);
-		if (!step.quotaRecovery && (interrupted || step.agentBusy)) {
+		if (step.kind !== "agy" && !step.quotaRecovery && (interrupted || step.agentBusy)) {
 			// Crash after the agent wrote a valid result, or the run that kept the agent busy wrote it:
 			// accept it without running the agent again.
 			const got = this.store.readResult(step);
@@ -356,17 +368,20 @@ export class Engine {
 
 		const task = buildTask(step, {
 			state: s,
-			config: this.config,
+			config: { ...this.config, debateTurns: this.#debateTurns(step) },
 			now: this.#now(),
 			resultPath: `.pi/competition/results/${step.key}.json`,
 			interrupted,
 			...(step.kind === "discussions" ? { requests: this.pendingRequests() } : {}),
+			...(step.kind === "agy" ? { reviewContext: reviewContext(this.store.projectDir, s, step, this.#now()) } : {}),
 		});
 		this.#busy = step;
 		this.#abort = new AbortController();
 		let run: AgentRun;
+		const ownerStore = this.store; // never resolve a replacement extension's current engine later
 		try {
-			run = await this.#deps.runAgent(step.agent, task, this.#abort.signal);
+			run = await this.#deps.runAgent(step.agent, task, this.#abort.signal,
+				step.kind === "agy" ? { writeSession: (text) => ownerStore.writeAgySession(text) } : undefined);
 		} catch (error) {
 			run = { status: "failed", output: "", error: error instanceof Error ? error.message : String(error) };
 		} finally {
@@ -383,6 +398,18 @@ export class Engine {
 		}
 		if (this.#disposed) return; // Pi reloaded or closed: the next engine resumes this step
 		this.store.assertOwned(); // never process an old agent reply after another window took over
+		// This must precede the pending/aborted branch: a user abort cannot turn an
+		// unconfirmed process tree into an ordinary runnable retry.
+		if (run.cleanupFailed) {
+			step.error = run.error ?? "AGY process cleanup could not be confirmed";
+			this.store.staleResult(step);
+			const leaseCollision = /^AGY process lease exists or cannot be persisted/.test(run.error ?? "") && !existsSync(this.store.path("agy-process-unresolved.json"));
+			this.#waitUser(step, leaseCollision
+				? `Another AGY turn may still be running or cleaning up. Wait for its confirmed cleanup to release .pi/competition/agy-process-lease.json, then explicitly /run retry ${step.key}. Do not remove an active turn's lease. If the lease is stuck after a crash, inspect all prior processes before manual recovery (see README)`
+				: `AGY process cleanup is unresolved. Inspect the unresolved process and its descendants. Remove BOTH .pi/competition/agy-process-unresolved.json and .pi/competition/agy-process-lease.json ONLY after confirming no orphan remains, restart Pi to clear the in-memory guard, then explicitly /run retry ${step.key}. Do not retry or remove either guard before that check`);
+			this.store.save(s, "process-cleanup-unresolved", { step: step.key, error: step.error });
+			return;
+		}
 		if (step.status !== "running") { // aborted; a simultaneous quota failure still needs confirmation
 			if (run.status === "failed" && POOL_EXHAUSTED.test(run.error ?? "")) this.#ensureQuotaRecovery(step, run.error ?? "");
 			return;
@@ -398,7 +425,7 @@ export class Engine {
 
 		// The agent's session was locked by another run (another window, or a run that outlived a
 		// reload): not this step's failure. Wait for it; its result may be this step's (see above).
-		if (run.status === "failed" && AGENT_BUSY.test(run.error ?? "")) {
+		if (step.kind !== "agy" && run.status === "failed" && AGENT_BUSY.test(run.error ?? "")) {
 			step.agentBusy = true;
 			this.#sleep(step, `${step.agent} is busy with another run of its session`, { kind: "time" }, AGENT_BUSY_RECHECK_SEC);
 			this.#log(`competition: ${step.key}: ${run.error}; trying again in ${AGENT_BUSY_RECHECK_SEC}s (not counted as a failure)`, "warning");
@@ -410,7 +437,7 @@ export class Engine {
 		// failure either. Wait until the first account is usable again, then run the agent again.
 		const quotaFailed = run.status === "failed" && POOL_EXHAUSTED.test(run.error ?? "");
 		const poolWait = quotaFailed ? poolWaitSec(run.error ?? "") : undefined;
-		if (poolWait !== undefined) {
+		if (poolWait !== undefined && step.kind !== "agy") {
 			const pool = POOL_EXHAUSTED.exec(run.error ?? "")?.[1] ?? "?";
 			step.error = run.error;
 			this.#sleep(step, `every account of pool "${pool}" is at its limit`, { kind: "time" }, poolWait);
@@ -420,8 +447,13 @@ export class Engine {
 			return;
 		}
 
-		if (quotaFailed) this.#ensureQuotaRecovery(step, run.error ?? "");
-		const got = this.store.readResult(step);
+		if (quotaFailed || (step.kind === "agy" && run.status === "failed" && /quota|rate.?limit|\b429\b|resource.?exhausted/i.test(run.error ?? ""))) this.#ensureQuotaRecovery(step, run.error ?? "");
+		// AGY is an output-only reviewer. Never accept a file left by a failed CLI run,
+		// nor let it publish canonical state before ownership, validation and recovery checks.
+		const parsed = step.kind === "agy" && run.status === "done" ? parseAgyResult(run.output, step.input) : undefined;
+		const got = step.kind === "agy"
+			? parsed?.ok ? { value: parsed.value } : { error: parsed && !parsed.ok ? parsed.error : `AGY ${run.status}: ${run.error ?? "no details"}` }
+			: this.store.readResult(step);
 		let problem: string | undefined;
 		if (step.quotaRecovery && run.status !== "done") {
 			problem = `the agent ${run.status}: ${run.error ?? "no details"}; quota recovery still requires successful confirmation`;
@@ -433,6 +465,7 @@ export class Engine {
 		} else if (got.value) {
 			const valid = validateResult(step.kind, got.value, step.input);
 			if (valid.ok) {
+				if (step.kind === "agy") this.store.writeResult(step, valid.value);
 				delete step.error;
 				// needs_user is not confirmation: keep the gate for /run done or retry.
 				if (valid.value.status !== "needs_user") delete step.quotaRecovery;
@@ -507,28 +540,49 @@ export class Engine {
 				if (typeof r.dailySubmissionLimit === "number") c.dailySubmissionLimit = r.dailySubmissionLimit;
 				s.discussionsNextAt = this.#iso(cfg.discussionCheckHours * 3_600_000);
 				if (step.kind === "scout") this.#startDebate(0, false);
-				else this.#add("adopt-research", 0, {});
+				else this.#add("adopt-research", 0, { ...this.#debateSettings(), turn: 1, debate: "" });
 				return;
 			}
 			case "adopt-research":
 				this.#done(step);
-				this.#add("critic", 0, { turn: 1, final: true, debate: "" }, "critic.t1");
+				this.#add("critic", 0, { ...i, turn: 1, debate: "", final: i.agyEnabled !== true, expectedProposalIds: r.proposals }, "critic.t1");
 				return;
 			case "research": {
 				this.#done(step);
+				if (i.closing === true) {
+					if (s.round === 0) s.round = 1;
+					this.#add("plan", s.round, { forceResearchDone: i.forced === true, closedByResearcher: true, consensus: false });
+					return;
+				}
 				const turn = Number(i.turn);
-				this.#add("critic", step.round, { ...i, turn, final: turn >= cfg.debateTurns }, `critic.t${turn}`);
+				this.#add("critic", step.round, { ...i, turn, final: turn >= this.#debateTurns(step), expectedProposalIds: r.proposals }, `critic.t${turn}`);
 				return;
 			}
 			case "critic": {
 				this.#done(step);
 				const turn = Number(i.turn);
-				if (i.final !== true) {
+				if (i.agyEnabled === true) this.#add("agy", step.round, { ...i, turn }, `agy.t${turn}`);
+				else if (i.final !== true) this.#add("research", step.round, { ...i, turn: turn + 1 }, `research.t${turn + 1}`);
+				else {
+					if (s.round === 0) s.round = 1;
+					this.#add("plan", s.round, { forceResearchDone: i.forced === true });
+				}
+				return;
+			}
+			case "agy": {
+				this.#done(step);
+				const turn = Number(i.turn);
+				if (this.#hasThreeWayConsensus(step, r)) {
+					this.#log(`competition: three-way consensus reached in turn ${turn} (Anthropic + Codex + AGY Carbon)`);
+					if (s.round === 0) s.round = 1;
+					this.#add("plan", s.round, { forceResearchDone: i.forced === true, consensus: true });
+					return;
+				}
+				if (turn < this.#debateTurns(step)) {
 					this.#add("research", step.round, { ...i, turn: turn + 1 }, `research.t${turn + 1}`);
 					return;
 				}
-				if (s.round === 0) s.round = 1;
-				this.#add("plan", s.round, { forceResearchDone: i.forced === true });
+				this.#add("research", step.round, { ...i, turn: turn + 1, closing: true }, "research.final");
 				return;
 			}
 			case "plan": {
@@ -657,7 +711,34 @@ export class Engine {
 
 	#startDebate(round: number, forced: boolean) {
 		const n = this.state!.steps.filter((x) => x.round === round && x.kind === "research" && x.input.turn === 1).length;
-		this.#add("research", round, { turn: 1, debate: n === 0 ? "" : `-${n + 1}`, forced }, "research.t1");
+		this.#add("research", round, { ...this.#debateSettings(), turn: 1, debate: n === 0 ? "" : `-${n + 1}`, forced }, "research.t1");
+	}
+
+	#debateSettings() {
+		const cfg = this.config;
+		return { agyEnabled: cfg.agyEnabled, debateTurns: cfg.debateTurns };
+	}
+
+	#debateTurns(step: Step): number {
+		// Pre-opt-in states have no snapshot and must stay two-party, even after a toggle.
+		const raw = readJson<Record<string, unknown>>(this.store.path("workflow.json"));
+		const legacy = typeof raw?.debateTurns === "number" && Number.isInteger(raw.debateTurns) && raw.debateTurns >= 1 && raw.debateTurns <= 6 ? raw.debateTurns : 2;
+		return Number(step.input.debateTurns ?? legacy);
+	}
+
+	/** Only complete, unique, matching approvals of the researcher's active set can converge. */
+	#hasThreeWayConsensus(agyStep: Step, agyResult: Record<string, unknown>): boolean {
+		const s = this.state!;
+		const turn = Number(agyStep.input.turn ?? 1);
+		const debate = String(agyStep.input.debate ?? "");
+		const sameTurn = (x: Step) => x.status === "done" && x.round === agyStep.round && String(x.input.debate ?? "") === debate && Number(x.input.turn ?? 0) === turn;
+		const criticStep = [...s.steps].reverse().find((x) => x.kind === "critic" && sameTurn(x));
+		const researchStep =
+			[...s.steps].reverse().find((x) => x.kind === "research" && x.input.closing !== true && sameTurn(x)) ??
+			(agyStep.round === 0 && turn === 1 && debate === "" ? [...s.steps].reverse().find((x) => x.kind === "adopt-research" && x.status === "done") : undefined);
+
+		const active = researchStep?.result?.proposals;
+		return approvesAll(criticStep?.result, active) && approvesAll(agyResult, active);
 	}
 
 	#finishRound(step: Step, score: { lb: number; rank?: number; top1?: number; cv?: number } | undefined, why?: string) {
@@ -814,7 +895,7 @@ export class Engine {
 	#resumePoolWaits(): boolean {
 		let resumed = false;
 		for (const step of this.state!.steps) {
-			if (step.status !== "waiting_user" || !/^failed \d+ times: /.test(step.userAction ?? "") || poolWaitSec(step.error ?? "") === undefined) continue;
+			if (step.kind === "agy" || step.status !== "waiting_user" || !/^failed \d+ times: /.test(step.userAction ?? "") || poolWaitSec(step.error ?? "") === undefined) continue;
 			step.retries = 0;
 			this.#requeue(step);
 			this.store.journal("resume-pool-wait", { step: step.key });

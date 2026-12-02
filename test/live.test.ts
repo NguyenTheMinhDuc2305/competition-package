@@ -54,5 +54,5 @@ test("elapsed time format", () => {
 });
 
 test("every step kind has a title", () => {
-	for (const kind of ["scout", "adopt-scout", "adopt-research", "research", "critic", "plan", "solve", "train", "collect", "cleanup", "review", "submit", "report", "discussions"]) assert.ok(STEP_TITLES[kind], kind);
+	for (const kind of ["scout", "adopt-scout", "adopt-research", "research", "critic", "agy", "plan", "solve", "train", "collect", "cleanup", "review", "submit", "report", "discussions"]) assert.ok(STEP_TITLES[kind], kind);
 });

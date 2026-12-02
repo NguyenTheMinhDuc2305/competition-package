@@ -3,7 +3,8 @@
 A durable multi-agent competition workflow for [Pi](https://pi.dev). Eight agents — scout, researcher, critic, planner, solver, trainer, reviewer, submitter — work in rounds toward one goal: **rank 1 on the final leaderboard**. The workflow always knows which step it is in, so closing Pi, a crash or an exhausted account leads to resuming, not starting over.
 
 ```text
-round 0   scout ─► researcher ⇄ critic (debate) ─► planner
+round 0   scout ─► (researcher → critic, 2 turns by default) ─► planner
+opt-in    researcher → critic → AGY, ≤3 cycles; consensus or researcher closing summary → planner
 round N   planner ─► solver ─► trainer ⏳ ─► collect ─► [cleanup] ─► reviewer ─► submitter ─► [score ⏳] ─► planner
 schedule  scout checks discussions every few hours, and posts the questions other agents ask for
 ```
@@ -27,6 +28,7 @@ Check these once per machine before the first competition:
 | Pi **1.6 or 1.7** (tested 1.6.0, 1.7.0), Node ≥ 22.19 | runs everything | `pi --version` |
 | The two other packages | agents and accounts | `pi list`; Pi warns at startup if one is missing |
 | An MCP server named **`browsermcp`** + the Browser MCP Chrome extension | scout, researcher, critic and submitter browse | `pi mcp list` shows `browsermcp` |
+| **Optional: Antigravity CLI (`agy`)** signed in (Google) | only for `agyEnabled: true`; ideas-only reviewer (`gemini-4-carbon-high`) | `agy models` |
 | `git` and a **private GitHub repository** for the competition | the solver pushes code; training clones it | `git remote -v` |
 | **Kaggle CLI** with `~/.kaggle/kaggle.json` | training on Kaggle, submission scores | `kaggle competitions list` |
 | `ssh` to your GPU server with a key (no password prompt) | training on SSH | `ssh <host> echo ok` |
@@ -222,7 +224,7 @@ Why: the strongest models where a mistake costs a whole round (planning, code, i
 
 ### Steps, results and resuming
 
-Each step is one agent with one task: what to read, what to do, and a **JSON result file** to write last. The workflow records the step as done only when that result is valid; otherwise it retries (showing the agent the problem), then asks you. Every transition is written to `state.json` and `journal.jsonl` first. A step that was running when Pi closed or crashed runs again (told it was interrupted) unless its valid result was already written. **Exception: quota-interrupted steps and interrupted train/submit runs require successful fresh agent confirmation**, never automatic acceptance of an existing result (a crash may have hidden the quota failure). One Pi window drives a workflow at a time; others can read `/run status`.
+Each step is one agent with one task: what to read, what to do, and a **JSON result file** to write last. The workflow records the step as done only when that result is valid; otherwise it retries (showing the agent the problem), then asks you. Every transition is written to `state.json` and `journal.jsonl` first. A step that was running when Pi closed or crashed runs again (told it was interrupted) unless its valid result was already written. **Exception: AGY reviews are rerun after interruption; quota-interrupted steps and interrupted train/submit runs require successful fresh agent confirmation**, never automatic acceptance of an existing result (a crash may have hidden the quota failure). One Pi window drives a workflow at a time; others can read `/run status`.
 
 On a model-pool quota failure, the workflow preserves progress and moves prior results to `.pi/competition/results/unconfirmed/<step>/`, clearly labelled **UNCONFIRMED**. It waits on a plain timer (no model) until the pool's reported cooldown, then reruns the **same persistent agent**. The agent must read workflow state, prior results, handoff and session, and query the original Kaggle/SSH job or platform submission with its original account/identifiers before confirming. A new launch/upload is allowed only after establishing the previous attempt did not happen; unresolved train/submit outcomes must return `needs_user`. A successful run must write a fresh valid canonical result with the current attempt's `quotaRecoveryToken` and a nonempty `quotaRecoveryEvidence` account of its checks; a stale file or failed/aborted run cannot advance the step. The engine checks this contract, not the truth of remote observations.
 
@@ -232,7 +234,8 @@ Idle user actions reload authoritative state under the acquired workflow lock, s
 
 ### Rounds
 
-- **Round 0**: the scout documents the competition and prepares the data; the researcher proposes; the critic objects; after the debate turns (default 2) each proposal is accepted, revised, rejected or disputed. There is no plan approval.
+- **Round 0**: the scout documents the competition and prepares the data; by default the researcher and critic debate for **two turns**, then the planner chooses. Adoption retains its single final critic review. Existing critic results without a `consensus` field remain compatible.
+- **Optional AGY debate**: set `"agyEnabled": true` in `.pi/competition/workflow.json` **before the debate starts**. Each cycle is researcher → critic → AGY. Mode and count are fixed for that debate, so config toggles affect the next debate only. Without an explicit `debateTurns`, enabled mode defaults to three cycles (also its maximum). Adoption passes the researcher's active proposal IDs to both reviewers. Early consensus requires unique, complete approvals covering exactly the active IDs from both reviewers; a flag alone never suffices. Otherwise the researcher closes after the last cycle, preserving disagreements, then the planner chooses—not a claim of consensus.
 - **Each round**: the planner picks one proposal and the training location (from `resources.md` and `usage.json`), or rejects proposals, asks for new research, or waits (e.g. "SSH only at night"). The solver implements it; the trainer launches training; the reviewer checks the downloaded results; the submitter submits by itself.
 - **Failures**: a failed training or review sends the solver back (2 more attempts by default), then the round is abandoned. N rounds without a better leaderboard score (default 3) force new research; N more stop the workflow and ask you. Reaching rank 1 stops it (configurable). The final deadline stops it.
 
@@ -254,9 +257,44 @@ Waiting never costs model calls: a sleeping step has a checker (Kaggle kernel st
 ## Settings
 
 - **`.pi/competition/resources.md`**: your training resources and limits, in words. The planner reads it every round.
-- **`.pi/competition/workflow.json`**: `debateTurns` (2), `discussionCheckHours` (6), `noImprovementRounds` (3), `maxStepRetries` (2), `maxFixAttempts` (2), `stopAtRank1` (true), `finalPhaseHours` (48), `defaultCheckEverySec` (900), `maxCheckErrors` (6). Invalid values are ignored (defaults used).
+- **`.pi/competition/workflow.json`**: `agyEnabled` (false), `debateTurns` (2 when disabled, 3 when enabled; explicit counts preserved up to the enabled maximum of 3), `agyModel` (`"gemini-4-carbon-high"`), `discussionCheckHours` (6), `noImprovementRounds` (3), `maxStepRetries` (2), `maxFixAttempts` (2), `stopAtRank1` (true), `finalPhaseHours` (48), `defaultCheckEverySec` (900), `maxCheckErrors` (6). Invalid values are ignored (defaults used).
 - **Agent files** in `.pi/agents/`: instructions, tools, browser access per agent.
 - **Models and accounts**: `/agent-model`, and the pools of custom-multi-account-package (`/pool`).
+
+### Optional AGY reviewer
+
+AGY is called directly through its signed-in CLI, not a ninth Pi subagent. It receives one task over stream-JSON stdin: the first `--print=` starts a new conversation, and later reviews pass the saved ID explicitly with `--conversation`. Prompts are not shell-interpolated. It reviews inline proposal/competition/debate markdown and the critic's recorded result. It is instructed to act as a **read-only reviewer of ideas**, never train, submit, upload, operate infrastructure or access credentials. Keep shared review markdown free of secrets. No training credentials are intentionally supplied by this integration.
+
+The inline planning snapshot includes the competition deadline, hours remaining, and allowlisted workflow settings (`finalPhaseHours`, `stopAtRank1`, `noImprovementRounds`, `maxFixAttempts`). **`resources.md` is never sent to AGY**: it may contain SSH/access credentials. To opt in to sharing resource feasibility limits, create `.pi/competition/planning-constraints.json` yourself, for example:
+
+```json
+{
+  "allowedLocations": ["ssh", "kaggle"],
+  "gpuMemoryGiB": 24,
+  "gpuHoursRemaining": 12,
+  "maxExperimentHours": 4,
+  "maxLocalStorageGiB": 100,
+  "maxConcurrentJobs": 1,
+  "sshAllowedUtcHours": [22, 6],
+  "colabRequiresUser": true
+}
+```
+
+Only these fields are shared. Limits must be finite numbers from 0 to 1,000,000; allowed locations are `ssh`, `kaggle`, `colab` (at most three). The optional UTC hour pair is a daily availability window (0–24; end before start crosses midnight). `colabRequiresUser` must be boolean. **Never put credentials, hostnames, commands or free-form notes here.** Unknown/invalid fields are omitted; missing limits are reported as unknown, not unlimited. Files larger than 8 KiB, symlinks, outside-project targets and malformed JSON are ignored. This opt-in summary is guidance, not authorization to run anything; keep it current with your actual resources.
+
+The runner uses a neutral temporary working directory rather than the competition repository and an environment allowlist (OS/path/locale/temp settings and HOME/APPDATA for AGY's own login). It does not forward Pi, infrastructure/API credentials or `NODE_OPTIONS`; `AGY_CLI` is resolved by the parent, not forwarded to the CLI. This reduces accidental access, but HOME and the filesystem still belong to the same OS user.
+
+Windows process lifetime is contained by a **kill-on-close Job Object**: the native process is created suspended, assigned before running, and descendants—including detached children—are terminated and cleanup confirmed. The wrapper monitors a pinned parent Pi process handle: parent death ends the Job, and a parent already dead during wrapper startup prevents child launch. POSIX uses a private process group, cleaned on normal exit as well as cancellation; a descendant that deliberately detaches/creates a new session can escape that group. These are process-lifetime controls, **not a hard read-only security guarantee**. CLI plan/sandbox flags alone do not establish one either (CLI 1.5.22 ignores plan mode with slash commands disabled, and its sandbox is not read-only). Only enable a trusted CLI in an environment appropriate for its permissions.
+
+AGY returns critic-like JSON (`summary`, `verdicts`, optional `consensus` and `sources`) instead of writing workflow files. The engine parses and validates successful output, checks any quota-recovery token/evidence, then atomically publishes the canonical result under its ownership lock. Session updates and stale-conversation tombstones also use the original engine's ownership-checked writer; a late runner cannot overwrite a new owner's session. Failed/aborted output is never accepted. Its JSON reviews remain in `.pi/competition/results/` for the researcher and planner. Quota/failure retries use bounded timed backoff (`maxStepRetries`); exhaustion asks you to fix the cause and `/run retry <agy-step>`, never silently skips AGY. Training/submission quota-recovery safeguards are unchanged.
+
+Before spawning, the runner exclusively creates `.pi/competition/agy-process-lease.json`. It retains this lease until all cleanup is confirmed, including across a reload window. **A lease collision can simply mean an older turn is still cleaning up:** wait for that turn to release its lease, then explicitly `/run retry <agy-step>`; do not remove an active turn's lease.
+
+**Actual unconfirmed process cleanup is not an ordinary retry.** The workflow immediately asks for help, even after an abort. The runner retains **both** `.pi/competition/agy-process-unresolved.json` and `.pi/competition/agy-process-lease.json`, plus an in-memory guard. Inspect the recorded process and all descendants. Only after confirming no orphan remains, remove **both files**, **restart Pi** to clear the in-memory guard, then explicitly `/run retry <agy-step>`. For a lease stuck after a crash, follow the same verification and recovery procedure (remove the unresolved marker too if present). Neither timer retries nor restarting Pi alone clears these files. Process containment after parent death does not automatically remove the durable lease: the next instance must still fail closed until cleanup is verified.
+
+New default config files leave `debateTurns` implicit. Existing files containing `"debateTurns": 2` retain that explicit choice when AGY is enabled; remove the field for the three-cycle default. For existing projects, **manually merge** the new researcher/critic/planner debate instructions from the templates into `.pi/agents/`, preserving your existing `model:`, `thinking:`, tool configuration and other customizations. Do not use `/init --force` just to enable AGY.
+
+Validation: a real Antigravity CLI 1.5.22 two-turn smoke test passed (new conversation, then explicit saved-ID resume). Automated tests use fake CLIs; this smoke result is not proof of read-only isolation or permission enforcement.
 
 ### Autonomous submission
 

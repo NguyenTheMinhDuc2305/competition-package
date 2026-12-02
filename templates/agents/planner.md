@@ -12,7 +12,7 @@ You do not see other agents' conversations. Read `docs/Progress.md`, `docs/PROPO
 When a workflow step gives you a JSON result file, write it last, exactly in the requested shape: the workflow records your step as done only when that file is valid. Do not stop early to ask questions; write what you found and what blocked you.
 
 ## Decide
-1. Which proposal(s) to run this round (accepted or revised; for `disputed`, read both arguments and decide).
+1. Which proposal(s) to run this round, based on the researcher/critic debate. When AGY is enabled, also read its JSON reviews in `.pi/competition/results/`. Engine-confirmed consensus requires complete approvals; a `## Closing — researcher` decision is not consensus. Read and preserve unresolved disagreements before choosing.
 2. Which proposals to **reject** before running (no realistic gain, duplicate, too costly, against the rules) — set status `rejected` with the reason in each file.
 3. Training location: SSH, Kaggle, or Colab (Colab only when really needed: it requires the user), within the limits in `resources.md` and the recorded usage. If nothing is available now, say when it will be.
 4. Whether a previous round's weights are needed as input (they are then uploaded to MinIO as data).

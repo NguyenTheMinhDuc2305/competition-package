@@ -13,18 +13,23 @@ const isStr = (v: unknown): v is string => typeof v === "string" && v.trim() !==
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const isIso = (v: unknown): v is string => isStr(v) && !Number.isNaN(Date.parse(v));
 const strList = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
+/** Empty active sets are allowed (no defensible proposals), but never empty or duplicate IDs. */
+const proposalIds = (v: unknown): v is string[] => Array.isArray(v) && v.every(isStr) && new Set(v).size === v.length;
 
 function oneOf<T extends string>(v: unknown, values: readonly T[]): v is T {
 	return typeof v === "string" && (values as readonly string[]).includes(v);
 }
 
+export const DEBATE_VERDICTS = ["accepted", "revised", "rejected", "changes_requested", "disputed"] as const;
+
 /** The schema shown to the agent, per step kind (also the contract checked below). */
 export const RESULT_SCHEMAS: Record<StepKind, string> = {
 	scout: `{"summary": string, "dataReady": boolean, "metricName": string, "metricDirection": "max" | "min", "codeCompetition": boolean, "deadline"?: ISO date-time of the final deadline, "dailySubmissionLimit"?: number, "important"?: string[]}`,
 	"adopt-scout": `{"summary": string, "dataReady": boolean, "metricName": string, "metricDirection": "max" | "min", "codeCompetition": boolean, "deadline"?: ISO date-time, "dailySubmissionLimit"?: number, "pastSubmissions"?: number, "important"?: string[]}`,
-	"adopt-research": `{"summary": string, "proposals": string[] (ids of the proposal files written, e.g. "proposal03")}`,
-	research: `{"summary": string, "proposals": string[] (ids of proposals created or revised in this turn)}`,
-	critic: `{"summary": string, "verdicts"?: [{"proposal": string, "verdict": "accepted" | "revised" | "rejected" | "disputed"}] (required on the final turn)}`,
+	"adopt-research": `{"summary": string, "proposals": string[] (ids of the active proposal files written, e.g. "proposal03")}`,
+	research: `{"summary": string, "proposals": string[] (ids of active runnable proposals you stand behind after this turn)}`,
+	critic: `{"summary": string, "verdicts"?: [{"proposal": string, "verdict": "accepted" | "revised" | "rejected" | "changes_requested" | "disputed"}] (required on final turn and every AGY-enabled turn), "consensus"?: boolean, "sources"?: string[]}`,
+	agy: `{"summary": string, "verdicts": [{"proposal": string, "verdict": "accepted" | "revised" | "rejected" | "changes_requested" | "disputed"}], "consensus"?: boolean, "sources"?: string[]}`,
 	plan: `{"summary": string, "action": "run" | "research" | "wait" | "stop", "proposal"?: string (for run), "location"?: "ssh" | "kaggle" | "colab" (for run), "until"?: ISO date-time (for wait), "reason": string}`,
 	solve: `{"summary": string, "commit": string (git commit hash pushed to GitHub)}`,
 	train: `{"summary": string, "status": "launched" | "completed" | "failed" | "needs_user", "location": "ssh" | "kaggle" | "colab", "check"?: CHECK (required for launched), "checkEverySec"?: number, "deadline"?: ISO date-time, "message"?: string (for needs_user: what the user must do), "remoteResources"?: string[]}`,
@@ -64,11 +69,32 @@ export function validateResult(kind: StepKind, v: R, input: R = {}): Validation 
 			]);
 		case "adopt-research":
 		case "research":
-			return need(v, [summary, [strList(v.proposals), "proposals must be a list of proposal ids"]]);
-		case "critic": {
+			return need(v, [summary, [strList(v.proposals), "proposals must be a list of proposal ids"],
+				[input.agyEnabled !== true || proposalIds(v.proposals), "AGY-enabled proposals must contain unique nonempty string ids"],
+			]);
+		case "critic":
+		case "agy": {
 			const verdicts = v.verdicts;
-			const valid = verdicts === undefined || (Array.isArray(verdicts) && verdicts.every((x) => x && isStr((x as R).proposal) && oneOf((x as R).verdict, ["accepted", "revised", "rejected", "disputed"] as const)));
-			return need(v, [summary, [valid, "verdicts must be [{proposal, verdict: accepted|revised|rejected|disputed}]"], [!input.final || Array.isArray(verdicts), "verdicts are required on the final turn"]]);
+			const validList =
+				Array.isArray(verdicts) &&
+				verdicts.every((x) => x && isStr((x as R).proposal) && oneOf((x as R).verdict, DEBATE_VERDICTS));
+			const required = kind === "agy" || input.agyEnabled === true || input.final === true;
+			const checkCoverage = (kind === "agy" || input.agyEnabled === true) && "expectedProposalIds" in input;
+			const expected = input.expectedProposalIds;
+			const expectedValid = proposalIds(expected);
+			const ids = validList ? verdicts.map((x) => (x as R).proposal) : [];
+			const coverage = validList && expectedValid && ids.length === expected.length &&
+				new Set(ids).size === ids.length && ids.every((id) => expected.includes(id as string));
+			// The engine derives consensus, including contradictory flags. Legacy critics need
+			// neither a flag nor verdicts before their final turn.
+			return need(v, [
+				summary,
+				[validList || (!required && verdicts === undefined), "verdicts must be [{proposal, verdict: accepted|revised|rejected|changes_requested|disputed}]; required on the final turn and AGY-enabled turns"],
+				[!checkCoverage || expectedValid, "expectedProposalIds must be a list of unique nonempty string ids"],
+				[!checkCoverage || coverage, "verdicts must cover exactly the expectedProposalIds once each: no duplicate, missing or unknown proposal ids"],
+				[v.consensus === undefined || typeof v.consensus === "boolean", "consensus must be true or false when present"],
+				[v.sources === undefined || strList(v.sources), "sources must be a list of text"],
+			]);
 		}
 		case "plan": {
 			const action = v.action;

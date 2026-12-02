@@ -69,7 +69,7 @@ const ROOT = ${JSON.stringify(root)};
 const answer = (key) => {
 	if (key.endsWith(".scout")) return { summary: "read the page", dataReady: true, metricName: "AUC", metricDirection: "max", codeCompetition: false, deadline: "2099-01-01T00:00:00Z", dailySubmissionLimit: 5 };
 	if (key.includes(".research")) return { summary: "ideas", proposals: ["proposal01"] };
-	if (key.includes(".critic")) return { summary: "verdicts", verdicts: [{ proposal: "proposal01", verdict: "accepted" }] };
+	if (key.includes(".critic")) return { summary: "verdicts", verdicts: [{ proposal: "proposal01", verdict: "accepted" }], consensus: true };
 	if (key.includes(".plan")) return { summary: "run on colab", action: "run", proposal: "proposal01", location: "colab", reason: "needs a big GPU" };
 	if (key.includes(".solve")) return { summary: "implemented", commit: "abc123" };
 	if (key.includes(".train")) return { summary: "notebook ready", status: "needs_user", location: "colab", message: "Upload colab/r1.ipynb, fill the placeholders, run it, put the zip in .pi/competition/runs/" };
@@ -111,9 +111,33 @@ export default function (pi) {
 `,
 );
 
+const FAKE_AGY = join(root, "fake-agy.mjs");
+writeFileSync(
+	FAKE_AGY,
+	`import { appendFileSync, readFileSync } from "node:fs";
+const args = process.argv.slice(2);
+const get = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
+if (get("--input-format") !== "stream-json" || get("--output-format") !== "stream-json" || !args.includes("--print=")) throw new Error("requires stream-json input/output and --print=");
+const resumed = readFileSync(${JSON.stringify(CALLS)}, "utf8").includes("agy:");
+if (resumed ? get("--conversation") !== "agy-e2e-conversation" : args.includes("--conversation")) throw new Error("first print starts new; resume requires explicit saved ID");
+let input = "";
+for await (const chunk of process.stdin) input += chunk;
+const messages = input.trim().split(/\\r?\\n/).map((line) => JSON.parse(line));
+if (messages.length !== 1) throw new Error("expected one prompt");
+const msg = messages[0].message;
+if (messages[0].event !== "user" || msg?.role !== "user" || typeof msg.content !== "string") throw new Error("expected AGY user event with string content");
+const task = msg.content;
+const m = /# Workflow step (\\S+)/.exec(task);
+if (!m || !task.includes("Exact expected active proposal IDs: [\\"proposal01\\"]") || task.includes("write the JSON result to")) throw new Error("invalid output-only review task");
+appendFileSync(${JSON.stringify(CALLS)}, "agy:" + m[1] + "\\n");
+const review = { summary: "carbon ok", verdicts: [{ proposal: "proposal01", verdict: "accepted" }], consensus: true };
+console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: JSON.stringify(review), conversation_id: get("--conversation") ?? "agy-e2e-conversation", usage: { input_tokens: 1000, output_tokens: 200 } } }));
+`,
+);
+
 // ---- run pi -----------------------------------------------------------------------------------
 const quote = (a) => (/[\s"&|<>^]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
-const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir };
+const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir, AGY_CLI: FAKE_AGY };
 delete env.PI_PROVIDER; // set by a parent Pi for its shell commands; would select its model here
 delete env.PI_MODEL;
 
@@ -296,7 +320,7 @@ try {
 	await scenario("13. /run start (Kaggle URL): platform and slug from the URL, first step ready", ["+fake-agents", "--approve", "-p", "/run start https://www.kaggle.com/competitions/demo-comp --fresh"], (out) => [
 		["started", /workflow started for demo-comp \(kaggle\)\. First step: r0\.scout \(scout\)/.test(out)],
 		["state recorded", state().competition.slug === "demo-comp" && state().competition.platform === "kaggle" && statuses()["r0.scout"] === "pending"],
-		["workflow.json written with defaults", JSON.parse(readFileSync(join(workflowDir, "workflow.json"), "utf8")).debateTurns === 2],
+		["workflow.json written with AGY disabled and implicit legacy count", JSON.parse(readFileSync(join(workflowDir, "workflow.json"), "utf8")).agyEnabled === false && JSON.parse(readFileSync(join(workflowDir, "workflow.json"), "utf8")).debateTurns === undefined],
 	]);
 
 	await scenario("14. /step runs exactly one step (a new Pi process takes over the lock)", ["+fake-agents", "--approve", "-p", "/step"], (out) => [
@@ -308,7 +332,8 @@ try {
 	await scenario("15. /autoloop on runs until a step needs the user (Colab)", ["+fake-agents", "--approve", "-p", "/autoloop on"], (out) => {
 		const s = statuses();
 		return [
-			["debate, plan, solve ran in order", agentCalls().slice(1).join() === "researcher:r0.research.t1,critic:r0.critic.t1,researcher:r0.research.t2,critic:r0.critic.t2,planner:r1.plan,solver:r1.solve,trainer:r1.train"],
+			["default legacy two-party debate, plan, solve ran in order", agentCalls().slice(1).join() === "researcher:r0.research.t1,critic:r0.critic.t1,researcher:r0.research.t2,critic:r0.critic.t2,planner:r1.plan,solver:r1.solve,trainer:r1.train"],
+			["AGY never invoked when disabled", !existsSync(join(workflowDir, "agy-session.json"))],
 			["Colab training waits for the user", s["r1.train"] === "waiting_user" && /needs you: Upload colab\/r1\.ipynb/.test(out)],
 			["autoloop stays on", state().autoloop === true],
 		];
@@ -413,6 +438,20 @@ try {
 		["next round planned", state().round === 4 && state().steps.find((s) => s.key === "r4.plan")?.status === "done"],
 		["best score unchanged", state().best?.lb === 0.8],
 		["journal has the reason", /"event":"user-skip-submission".*"reason":"Exact duplicate/.test(readFileSync(join(workflowDir, "journal.jsonl"), "utf8"))],
+	]);
+
+	// Opt in only for a NEW debate: the earlier scenarios proved the default legacy path.
+	writeFileSync(join(workflowDir, "workflow.json"), JSON.stringify({ agyEnabled: true }));
+	const beforeAgy = agentCalls().length;
+	await scenario("23. Opt-in AGY uses stdin JSON review, engine publishes it, then planner", ["+fake-agents", "--approve", "-p", "/run stop", "/run start agy-demo --fresh", "/autoloop on"], () => [
+		["three-way order", agentCalls().slice(beforeAgy).join() === "scout:r0.scout,researcher:r0.research.t1,critic:r0.critic.t1,agy:r0.agy.t1,planner:r1.plan,solver:r1.solve,trainer:r1.train"],
+		["canonical AGY JSON accepted", state().steps.find((s) => s.kind === "agy")?.result?.summary === "carbon ok" && existsSync(join(workflowDir, "results/r0.agy.t1.json"))],
+		["engine consensus", state().steps.find((s) => s.kind === "plan")?.input?.consensus === true],
+		["AGY headless conversation persisted", existsSync(join(workflowDir, "agy-session.json"))],
+	]);
+	await scenario("24. Later AGY review resumes the explicit saved conversation", ["+fake-agents", "--approve", "-p", "/run stop", "/run start agy-resume-demo --fresh", "/autoloop on"], () => [
+		["resumed review accepted", state().steps.find((s) => s.kind === "agy")?.status === "done"],
+		["conversation retained", existsSync(join(workflowDir, "agy-session.json")) && JSON.parse(readFileSync(join(workflowDir, "agy-session.json"), "utf8")).conversationId === "agy-e2e-conversation"],
 	]);
 } finally {
 	server.close();
