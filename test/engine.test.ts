@@ -37,7 +37,9 @@ function harness(scripts: Partial<Record<string, Script>>, exec: ExecRunner = as
 		if (out === "stale") throw new Error(STALE_ERROR); // pi.getAllTools() of a replaced instance
 		if (out !== "nothing") {
 			mkdirSync(join(dir, ".pi", "competition", "results"), { recursive: true });
-			writeFileSync(join(dir, resultPath[1]!), JSON.stringify(out));
+			writeFileSync(join(dir, resultPath[1]!), JSON.stringify(step.quotaRecovery ? {
+				...out, quotaRecoveryToken: step.quotaRecovery.confirmationToken, quotaRecoveryEvidence: "Checked prior work in the persistent session",
+			} : out));
 		}
 		return { status: "done", output: "ok" };
 	};

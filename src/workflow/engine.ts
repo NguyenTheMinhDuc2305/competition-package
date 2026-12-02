@@ -9,12 +9,14 @@
  *   schedule  discussions (scout) every few hours, or at once when an agent wrote a request
  *
  * Durable: state.json + journal.jsonl are written before and after every agent run; a step found
- * "running" after a crash is re-run, unless its valid result was already written. Waiting (training,
+ * "running" after a crash is re-run, unless its valid result was already written (never autoaccepted
+ * for train/submit or quota recovery: those require successful fresh agent confirmation). Waiting (training,
  * scores, quotas, retry backoff) is a "sleeping" step with a checker: plain commands, no model.
  * No Pi imports.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { type CheckOutcome, type CheckShell, type ExecRunner, parseCsv, runCheck } from "../engine/checkers.ts";
 import { readJson, RunStore, WORKFLOW_VERSION, writeFileAtomic } from "../engine/store.ts";
 import type { CheckSpec, Competition, RunState, Step, StepKind } from "../engine/types.ts";
@@ -103,6 +105,7 @@ export class Engine {
 	state: RunState | undefined;
 	#deps: EngineDeps;
 	#busy: Step | undefined;
+	#ticking = false;
 	#abort: AbortController | undefined;
 	#disposed = false;
 
@@ -133,7 +136,7 @@ export class Engine {
 	 * Stop for good (Pi is reloading or closing): stop the agent working now, run nothing more and
 	 * never write the run again, so this engine cannot race the one that replaces it. A step that
 	 * was running stays "running" in state.json: the next engine resumes it (and accepts its result
-	 * if the agent had written a valid one).
+	 * if the agent had written a valid one, except train/submit and quota recovery).
 	 */
 	dispose(): void {
 		if (this.#disposed) return;
@@ -146,7 +149,7 @@ export class Engine {
 	}
 
 	reload(): RunState | undefined {
-		if (!this.#busy) this.state = this.store.load();
+		if (!this.#busy && !this.#ticking) this.state = this.store.load();
 		return this.state;
 	}
 
@@ -161,8 +164,8 @@ export class Engine {
 	// ---- start --------------------------------------------------------------------------------------
 
 	async start(options: { name: string; url?: string; platform: Competition["platform"]; slug?: string; adopt: boolean }): Promise<RunState> {
-		if (this.state && this.state.status === "active") throw new Error("a workflow is already running in this repository (/run status)");
-		this.lock();
+		const current = this.#prepareMutation();
+		if (current?.status === "active") throw new Error("a workflow is already running in this repository (/run status)");
 		writeDefaultConfig(this.store.path("workflow.json"));
 		for (const d of ["results", "handoff", "debate", "requests", "runs"]) mkdirSync(this.store.path(d), { recursive: true });
 		const now = this.#iso();
@@ -233,10 +236,36 @@ export class Engine {
 		this.#log(`competition: ${step.key} needs you: ${action}`, "warning");
 	}
 
+	/** Persist the gate before moving evidence: a crash at either boundary cannot accept it.
+	 * Also recognises old-format pool waits before retry/done can erase their error. A crashed
+	 * train/submit may have hit quota BEFORE we could save that fact: treat its outcome as unknown,
+	 * not successful just because it wrote a result. Other non-quota crash recovery is unchanged.
+	 */
+	#ensureQuotaRecovery(step: Step, quotaError?: string): void {
+		const legacy = OPEN.has(step.status) && (POOL_EXHAUSTED.test(step.error ?? "") || /^every account of pool ".*" is at its limit$/.test(step.wait?.reason ?? ""));
+		const uncertainJob = step.status === "running" && (step.kind === "train" || step.kind === "submit");
+		let changed = false;
+		if (quotaError !== undefined || (!step.quotaRecovery && (legacy || uncertainJob))) {
+			step.quotaRecovery ??= { since: this.#iso() };
+			if (quotaError !== undefined) step.error = quotaError;
+			changed = true;
+		}
+		// Older states may pair a quota error/gate with a real job checker. Preserve that
+		// checker for the agent, but only a confirmation timer may wake this step now.
+		if (step.quotaRecovery && step.wait && step.wait.check.kind !== "time") {
+			step.quotaRecovery.previousWait ??= step.wait;
+			const delay = poolWaitSec(step.error ?? "") ?? 0;
+			this.#sleep(step, "quota recovery requires agent confirmation", { kind: "time" }, delay, this.#iso(delay * 1000));
+			changed = true;
+		}
+		if (changed) this.store.save(this.state!, "quota-recovery-required", { step: step.key });
+		if (step.quotaRecovery) this.store.preserveUnconfirmed(step);
+	}
+
 	/** Re-queue a step to run its agent again (its old result can no longer be accepted). */
 	#requeue(step: Step) {
 		// After a busy agent, the other run may have written this step's result: keep it (see #runStep).
-		if (!step.agentBusy) this.store.staleResult(step);
+		if (!step.agentBusy || step.quotaRecovery) this.store.staleResult(step);
 		step.status = "pending";
 		delete step.wait;
 		delete step.userAction;
@@ -255,7 +284,7 @@ export class Engine {
 
 	nextRunnable(): Step | undefined {
 		const s = this.state;
-		if (!s || s.status !== "active" || this.#busy || this.#disposed) return undefined;
+		if (!s || s.status !== "active" || this.#busy || this.#ticking || this.#disposed) return undefined;
 		return (
 			s.steps.find((x) => x.status === "running") ?? // interrupted by a crash or close
 			s.steps.find((x) => x.status === "pending" && x.kind === "discussions") ??
@@ -265,11 +294,13 @@ export class Engine {
 
 	/** Run one runnable step. Returns it, or undefined when nothing can run now. */
 	async runOne(): Promise<Step | undefined> {
-		if (this.#disposed) return undefined;
+		if (this.#disposed || this.#busy || this.#ticking) return undefined;
+		this.lock();
 		this.reload();
 		if (!this.state) throw new Error("no workflow in this repository: /run start <competition url>");
-		this.lock();
 		await this.tick();
+		if (this.#disposed) return undefined;
+		this.store.assertOwned();
 		const step = this.nextRunnable();
 		if (!step) return undefined;
 		await this.#runStep(step);
@@ -299,7 +330,8 @@ export class Engine {
 	async #runStep(step: Step): Promise<void> {
 		const s = this.state!;
 		const interrupted = step.status === "running";
-		if (interrupted || step.agentBusy) {
+		this.#ensureQuotaRecovery(step);
+		if (!step.quotaRecovery && (interrupted || step.agentBusy)) {
 			// Crash after the agent wrote a valid result, or the run that kept the agent busy wrote it:
 			// accept it without running the agent again.
 			const got = this.store.readResult(step);
@@ -318,6 +350,7 @@ export class Engine {
 		this.store.staleResult(step);
 		step.status = "running";
 		step.startedAt = this.#iso();
+		if (step.quotaRecovery) step.quotaRecovery.confirmationToken = randomUUID();
 		this.store.save(s, "running", { step: step.key, agent: step.agent, interrupted });
 		this.#log(`competition: ${step.key} → ${step.agent}`);
 
@@ -340,7 +373,8 @@ export class Engine {
 			const aborted = this.#abort.signal.aborted;
 			this.#busy = undefined;
 			this.#abort = undefined;
-			if (aborted) {
+			if (aborted && !this.#disposed) {
+				this.store.assertOwned();
 				step.status = "pending";
 				step.error = "stopped by the user before finishing";
 				this.store.save(s, "aborted", { step: step.key });
@@ -348,7 +382,11 @@ export class Engine {
 			}
 		}
 		if (this.#disposed) return; // Pi reloaded or closed: the next engine resumes this step
-		if (step.status !== "running") return; // aborted
+		this.store.assertOwned(); // never process an old agent reply after another window took over
+		if (step.status !== "running") { // aborted; a simultaneous quota failure still needs confirmation
+			if (run.status === "failed" && POOL_EXHAUSTED.test(run.error ?? "")) this.#ensureQuotaRecovery(step, run.error ?? "");
+			return;
+		}
 
 		// This engine belongs to an extension instance Pi has replaced (a reload it missed): stop for
 		// good without writing. Not the step's failure; the current engine resumes the step.
@@ -370,23 +408,34 @@ export class Engine {
 
 		// Every account of the model's pool is at its limit for now (shared cooldowns): not this step's
 		// failure either. Wait until the first account is usable again, then run the agent again.
-		const poolWait = run.status === "failed" ? poolWaitSec(run.error ?? "") : undefined;
+		const quotaFailed = run.status === "failed" && POOL_EXHAUSTED.test(run.error ?? "");
+		const poolWait = quotaFailed ? poolWaitSec(run.error ?? "") : undefined;
 		if (poolWait !== undefined) {
 			const pool = POOL_EXHAUSTED.exec(run.error ?? "")?.[1] ?? "?";
-			this.store.staleResult(step);
 			step.error = run.error;
 			this.#sleep(step, `every account of pool "${pool}" is at its limit`, { kind: "time" }, poolWait);
+			this.#ensureQuotaRecovery(step, run.error ?? ""); // persist gate AND timer before moving evidence
 			this.#log(`competition: ${step.key}: every account of pool "${pool}" is at its limit; ${step.agent} runs again at ${clock(step.wait!.nextCheckAt)} (not counted as a failure)`, "warning");
 			this.store.save(s, "pool-wait", { step: step.key, pool, waitSec: poolWait });
 			return;
 		}
 
+		if (quotaFailed) this.#ensureQuotaRecovery(step, run.error ?? "");
 		const got = this.store.readResult(step);
 		let problem: string | undefined;
-		if (got.value) {
+		if (step.quotaRecovery && run.status !== "done") {
+			problem = `the agent ${run.status}: ${run.error ?? "no details"}; quota recovery still requires successful confirmation`;
+		} else if (step.quotaRecovery && got.value && (
+			got.value.quotaRecoveryToken !== step.quotaRecovery.confirmationToken ||
+			typeof got.value.quotaRecoveryEvidence !== "string" || !got.value.quotaRecoveryEvidence.trim()
+		)) {
+			problem = "quota recovery requires a fresh result with this attempt's quotaRecoveryToken and quotaRecoveryEvidence";
+		} else if (got.value) {
 			const valid = validateResult(step.kind, got.value, step.input);
 			if (valid.ok) {
 				delete step.error;
+				// needs_user is not confirmation: keep the gate for /run done or retry.
+				if (valid.value.status !== "needs_user") delete step.quotaRecovery;
 				this.#complete(step, valid.value);
 				this.#announce(step);
 				this.store.save(s, (step.status as Step["status"]), { step: step.key, result: valid.value });
@@ -681,6 +730,18 @@ export class Engine {
 
 	/** Wake due sleeping steps (checkers), schedule discussions, enforce the deadline. */
 	async tick(): Promise<void> {
+		if (this.#disposed || this.#busy || this.#ticking) return;
+		this.lock();
+		this.reload();
+		this.#ticking = true;
+		try {
+			await this.#tick();
+		} finally {
+			this.#ticking = false;
+		}
+	}
+
+	async #tick(): Promise<void> {
 		const s = this.state;
 		if (!s || s.status !== "active" || this.#disposed) return;
 		const now = this.#now().getTime();
@@ -692,12 +753,17 @@ export class Engine {
 			return;
 		}
 
+		for (const step of s.steps) {
+			if (step !== this.#busy && OPEN.has(step.status)) this.#ensureQuotaRecovery(step);
+		}
 		if (this.#repairUnlaunchedTraining()) changed = true;
 		if (this.#resumePoolWaits()) changed = true;
 
 		for (const step of s.steps) {
 			if (step.status !== "sleeping" || !step.wait || Date.parse(step.wait.nextCheckAt) > now) continue;
 			const outcome = await runCheck(step.wait.check, this.#deps.exec, { shell: this.#deps.checkShell?.(), cwd: this.#deps.projectDir });
+			if (this.#disposed) return;
+			this.store.assertOwned(); // a checker from an old owner must not advance or archive anything
 			this.#onCheck(step, outcome);
 			changed = true;
 		}
@@ -759,6 +825,14 @@ export class Engine {
 	}
 
 	#onCheck(step: Step, outcome: CheckOutcome) {
+		if (step.quotaRecovery) {
+			// Defence in depth: even a legacy/in-flight external checker can only request
+			// confirmation, never finish training or create downstream steps.
+			this.#ensureQuotaRecovery(step);
+			if (step.wait && Date.parse(step.wait.nextCheckAt) > this.#now().getTime()) return;
+			this.#requeue(step);
+			return;
+		}
 		const wait = step.wait!;
 		wait.lastCheck = { at: this.#iso(), outcome: outcome.state, ...(outcome.detail ? { detail: outcome.detail } : {}) };
 		// A training step sleeps for two different reasons: its launched job (a job check: kernel, SSH
@@ -830,14 +904,32 @@ export class Engine {
 
 	// ---- user actions ----------------------------------------------------------------------------------
 
+	/** Resolve mutations from authoritative state while idle. Never replace an in-flight tick's
+	 * snapshot; stop/autoloop alone may update an active agent's shared state (without reloading).
+	 */
+	#prepareMutation(allowAgent = false): RunState | undefined {
+		if (this.#disposed) throw new Error("this workflow instance was closed; open Pi again");
+		if (this.#ticking) throw new Error("a workflow check is running; wait for it to finish before changing the workflow");
+		if (this.#busy) {
+			if (!allowAgent) throw new Error(`a step is running (${this.#busy.key}); wait for it to finish before changing the workflow`);
+			this.store.assertOwned();
+			return this.state;
+		}
+		this.lock();
+		return this.reload();
+	}
+
 	/** The user finished what a waiting step asked for (Colab run, manual cleanup, manual check). */
 	userDone(key: string): string {
-		const s = this.state;
+		const s = this.#prepareMutation();
 		const step = this.step(key);
 		if (!s || !step) throw new Error(`no step ${key} (/run status lists them)`);
 		if (step.status !== "waiting_user" && step.status !== "sleeping") throw new Error(`${key} is ${step.status}, not waiting for you`);
-		this.lock();
-		if (step.kind === "train") {
+		this.#ensureQuotaRecovery(step);
+		if (step.quotaRecovery) {
+			step.retries = 0;
+			this.#requeue(step); // user acknowledgement cannot confirm a quota-interrupted job
+		} else if (step.kind === "train") {
 			this.#done(step);
 			this.#add("collect", step.round, { ...this.#carry(step), trainKey: step.key, trainingFailed: false, userRan: true });
 		} else if (step.kind === "cleanup") {
@@ -858,9 +950,12 @@ export class Engine {
 	 * uses the project's own Kaggle token). Neither the agent nor the job runs again.
 	 */
 	recheck(key: string, check?: CheckSpec): string {
-		const s = this.state;
+		const s = this.#prepareMutation();
 		const step = this.step(key);
 		if (!s || !step) throw new Error(`no step ${key} (/run status lists them)`);
+		if (step.quotaRecovery || POOL_EXHAUSTED.test(step.error ?? "") || /^every account of pool /.test(step.wait?.reason ?? "")) {
+			throw new Error(`${key} requires agent confirmation after quota interruption; use /run retry, not a job check`);
+		}
 		// The wait it had: still sleeping, or parked when it was handed to the user. Older runs did not
 		// keep it: the check is then in the step's result (training) or the submit step's result (score).
 		const was = step.wait ?? step.parkedWait;
@@ -871,7 +966,6 @@ export class Engine {
 		if (!next || next.kind === "time" || next.kind === "agent") {
 			throw new Error(`${key} has no job check to run again; give one: /run recheck ${key} '{"kind":"command","command":"…"}'`);
 		}
-		this.lock();
 		const fromResult = (name: string) => step.result?.[name] ?? submitted?.[name];
 		const everySec = was?.checkEverySec ?? (typeof fromResult("checkEverySec") === "number" ? (fromResult("checkEverySec") as number) : step.kind === "report" ? REPORT_CHECK_SEC : this.config.defaultCheckEverySec);
 		// A deadline that has passed is not applied again: the user chose to keep waiting.
@@ -900,13 +994,13 @@ export class Engine {
 		if (!this.state) throw new Error(`no step ${key} (/run status lists them)`);
 		// Another Pi window may have finished the submission since this engine loaded state. Lock
 		// first, then read the latest state and revalidate; never overwrite its completed result.
-		this.lock();
-		this.reload();
-		const s = this.state!;
+		const s = this.#prepareMutation();
+		if (!s) throw new Error(`no step ${key} (/run status lists them)`);
 		const step = this.step(key);
 		if (!step) throw new Error(`no step ${key} (/run status lists them)`);
 		if (s.status !== "active") throw new Error(`workflow is ${s.status}; /run resume first`);
 		if (step.kind !== "submit" || step.status !== "waiting_user") throw new Error(`${key} is ${step.kind} (${step.status}); only a waiting submission can be skipped`);
+		if (step.quotaRecovery || POOL_EXHAUSTED.test(step.error ?? "")) throw new Error(`${key} requires agent confirmation after quota interruption before it can advance`);
 		const review = typeof step.input.reviewKey === "string" ? this.step(step.input.reviewKey) : undefined;
 		if (!review || review.kind !== "review" || review.status !== "done" || review.round !== step.round || review.result?.verdict !== "pass") {
 			throw new Error(`${key} has no passing review; refusing to skip a submission with an invalid review`);
@@ -928,12 +1022,11 @@ export class Engine {
 
 	/** Run a step's agent again (its earlier result is set aside). */
 	retry(key: string): string {
-		const s = this.state;
+		const s = this.#prepareMutation();
 		const step = this.step(key);
 		if (!s || !step) throw new Error(`no step ${key} (/run status lists them)`);
-		if (step.status === "running" && this.#busy?.key === key) throw new Error(`${key} is running now`);
 		if (step.status === "done") throw new Error(`${key} is done; later steps already used its result`);
-		this.lock();
+		this.#ensureQuotaRecovery(step);
 		step.retries = 0;
 		delete step.error;
 		delete step.agentBusy; // an explicit retry starts the agent afresh
@@ -943,9 +1036,8 @@ export class Engine {
 	}
 
 	setAutoloop(on: boolean) {
-		const s = this.state;
+		const s = this.#prepareMutation(true);
 		if (!s) throw new Error("no workflow in this repository: /run start <competition url>");
-		this.lock();
 		s.autoloop = on;
 		if (on && s.status === "stopped") this.#reactivate();
 		this.store.save(s, on ? "autoloop-on" : "autoloop-off");
@@ -956,11 +1048,10 @@ export class Engine {
 	 * one step can run. Returns why nothing can run when the workflow is finished.
 	 */
 	prepareStep(): string | undefined {
-		const s = this.reload();
+		const s = this.#prepareMutation();
 		if (!s) return "no workflow in this repository: /run start <competition url>";
 		if (s.status === "done") return `the workflow is finished (${s.stopReason ?? "done"}); start a new one with /run start`;
 		if (s.status === "stopped") {
-			this.lock();
 			this.#reactivate();
 			this.store.save(s, "step-reactivate");
 		}
@@ -978,9 +1069,8 @@ export class Engine {
 	}
 
 	stop(reason = "stopped by the user") {
-		const s = this.state;
+		const s = this.#prepareMutation(true);
 		if (!s) return;
-		this.lock();
 		this.#stop(reason);
 		this.store.save(s, "stop");
 	}

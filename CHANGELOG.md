@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.17]
+
+- Recovery hardening: idle user actions acquire the workflow lock and reload authoritative state before resolving steps; actions cannot replace an outstanding check's snapshot. Stop/autoloop during an agent run retain its shared state. Result/evidence archiving is ownership-checked inside the lock claim, and late agent/check replies are rejected after takeover.
+- Legacy quota states with external job checkers now preserve those checkers as unconfirmed evidence and schedule agent confirmation instead. Even an in-flight completed/failed check cannot advance a gated step. Colab recovery can confirm verified completed local outputs with a fresh `completed` result rather than repeatedly asking the user to run training.
+
+- Quota recovery never accepts a launched/submitted result from a failed agent. A durable gate and separate `results/unconfirmed/<step>/` evidence survive repeated quota, crash/restart, stop/retry and old-format pool-wait migration. Cooldowns remain model-free timers. The same persistent agent must inspect state/results/handoff/session and query the original job or submission before confirming; relaunch/upload only after establishing absence, unresolved train/submit outcomes → `needs_user`.
+- Confirmation requires a successful agent run, fresh valid canonical JSON, an attempt-specific token and verification evidence. Interrupted train/submit runs also use this gate because a crash may precede recording a quota failure. `/run done`, recheck, skip, busy-agent recovery and stale results cannot bypass it. Non-quota crash recovery for other steps is unchanged.
+- Added isolated train/submit regressions for evidence retention, model-free waits, repeated quota, missing/invalid/stale confirmations, failed/aborted agents, crash boundaries, user actions and migration; no live jobs or submissions.
+
 ## [0.3.16]
 
 - Fixed: an engine left over from an extension instance Pi had replaced (`/reload` in a Pi window started before 0.3.10) kept running steps beside the current one. Each failed at once with `This extension ctx is stale after session replacement or reload`, was counted as a failed attempt and, after three, handed to the user (seen 19 times in one project: training, collection, solve, discussions, submission). Such an engine now stops for good on that error, writes nothing and counts nothing; the current engine runs the step. Steps parked this way earlier are not resumed automatically (a submission could upload); `/run retry` or `/run skip` them.

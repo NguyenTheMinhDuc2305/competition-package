@@ -78,6 +78,11 @@ export interface Step {
 	 * start: not a failed attempt. That run may write this step's result, so it is accepted next time.
 	 */
 	agentBusy?: boolean;
+	/** Quota interrupted this step (or a crashed train/submit has an unknown agent outcome):
+	 * results are evidence only until a successful fresh confirmation. Persisted before moving
+	 * any files; retained across crashes, retries and needs_user.
+	 */
+	quotaRecovery?: { since: string; confirmationToken?: string; /** Original job checker: evidence only, never permission to advance. */ previousWait?: WaitInfo };
 	/**
 	 * The wait a job step had when it was handed to the user because its checks kept failing or its
 	 * deadline passed. /run recheck goes back to it (same check, interval and reason).

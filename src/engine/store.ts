@@ -2,7 +2,8 @@
  * Files of a run under <repo>/.pi/competition/: state.json (atomic), journal.jsonl (append-only),
  * lock.json (one Pi process drives the run). No Pi imports.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { RunState, Step } from "./types.ts";
 
@@ -103,8 +104,7 @@ export class RunStore {
 	/** Save the whole state and journal what changed, only while this Pi process owns the run. */
 	save(state: RunState, event: string, detail?: Record<string, unknown>): void {
 		if (this.#closed) return;
-		this.#withLockClaim(() => {
-			if (this.readLock()?.pid !== this.#pid) throw new Error("workflow lock was lost to another Pi window; refusing to overwrite its state");
+		this.#withOwnership(() => {
 			state.updatedAt = new Date(this.#now()).toISOString();
 			this.journal(event, detail);
 			writeFileAtomic(this.statePath, `${JSON.stringify(state, null, 2)}\n`);
@@ -135,14 +135,56 @@ export class RunStore {
 		}
 	}
 
+	/** Quota results (including old-version .stale files) are evidence, never canonical results.
+	 * Unique destinations preserve repeated attempts even at the same clock time. Safe to repeat
+	 * after a crash: the engine persists quotaRecovery BEFORE calling this.
+	 */
+	preserveUnconfirmed(step: Step): void {
+		if (this.#closed) return;
+		this.#withOwnership(() => this.#preserveUnconfirmed(step));
+	}
+
+	#preserveUnconfirmed(step: Step): void {
+		const dir = this.path("results", "unconfirmed", step.key);
+		mkdirSync(dir, { recursive: true });
+		writeFileAtomic(join(dir, "README.md"), "# UNCONFIRMED quota-interrupted evidence\n\nNot an accepted result. Query the original job/submission before confirming; never replay side effects from these files.\n");
+		if (step.result && !existsSync(join(dir, "state-result.json"))) {
+			writeFileAtomic(join(dir, "state-result.json"), `${JSON.stringify(step.result, null, 2)}\n`);
+		}
+		if (step.quotaRecovery?.previousWait && !existsSync(join(dir, "wait.json"))) {
+			writeFileAtomic(join(dir, "wait.json"), `${JSON.stringify(step.quotaRecovery.previousWait, null, 2)}\n`);
+		}
+		const name = `${step.key}.json`;
+		for (const file of readdirSync(this.path("results"))) {
+			if (file === name || (file.startsWith(`${name}.`) && file.endsWith(".stale"))) {
+				renameSync(this.path("results", file), join(dir, `${randomUUID()}-${file}`));
+			}
+		}
+	}
+
 	/** Move a result aside so a re-run cannot accept it (explicit /run retry). */
 	staleResult(step: Step): void {
 		if (this.#closed) return;
-		const path = this.resultPath(step);
-		if (existsSync(path)) renameSync(path, `${path}.${this.#now()}.stale`);
+		this.#withOwnership(() => {
+			if (step.quotaRecovery) return this.#preserveUnconfirmed(step);
+			const path = this.resultPath(step);
+			if (existsSync(path)) renameSync(path, `${path}.${this.#now()}.stale`);
+		});
 	}
 
 	// ---- lock -------------------------------------------------------------------------------------
+
+	/** Revalidate after asynchronous work, without reacquiring a lock lost to another window. */
+	assertOwned(): void {
+		this.#withOwnership(() => {});
+	}
+
+	#withOwnership<T>(action: () => T): T {
+		return this.#withLockClaim(() => {
+			if (this.#closed || this.readLock()?.pid !== this.#pid) throw new Error("workflow lock was lost to another Pi window or closed; refusing to mutate workflow files");
+			return action();
+		});
+	}
 
 	readLock(): LockInfo | undefined {
 		return readJson<LockInfo>(this.path("lock.json"));

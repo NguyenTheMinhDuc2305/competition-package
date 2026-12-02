@@ -36,6 +36,13 @@ function header(step: Step, ctx: TaskContext): string[] {
 	];
 	if (hoursLeft !== undefined && hoursLeft <= ctx.config.finalPhaseHours) lines.push(`**Final phase:** less than ${ctx.config.finalPhaseHours} hours left — favour choosing and securing the final submissions over new long experiments.`);
 	if (ctx.interrupted) lines.push("**This step was interrupted before (Pi closed or crashed).** First check what you already did (files, your session, remote jobs), then continue without repeating side effects.");
+	if (step.quotaRecovery) lines.push(
+		"**QUOTA RECOVERY — previous work is UNCONFIRMED, not a request to start over.** Continue in this same persistent agent session.",
+		`First read ${W}/state.json, ${W}/journal.jsonl, your prior session, ${W}/handoff/${step.key}.md, and all prior results/evidence in ${W}/results/unconfirmed/${step.key}/ (including old .stale files). Missing results do NOT prove that nothing happened.`,
+		"Before confirming, query the ORIGINAL Kaggle kernel/version, SSH job/process/output markers, or platform submission history using the original account/key and recorded job/submission identifiers. For Colab training, instead verify the user's completed local outputs against the original notebook/handoff as described below. Keep the same submission idempotency key. Preserve progress, outputs and remote resources; do not delete or relaunch a running/completed job, or upload a duplicate.",
+		"Only launch/upload anew after establishing that the previous attempt did NOT happen. If the outcome remains unresolved (including inaccessible history), return status needs_user with a concrete message for train/submit; for other steps explain the blocker instead of claiming completion.",
+		"Write a fresh canonical result LAST after verification, not a copy of the old result. Record what you queried, identifiers, observations and whether you reused an existing job/submission or established its absence in quotaRecoveryEvidence. A failed/aborted agent run cannot confirm recovery.",
+	);
 	if (step.error) lines.push(`**The previous attempt of this step had a problem:** ${step.error}`);
 	return lines;
 }
@@ -47,6 +54,9 @@ function footer(step: Step, ctx: TaskContext): string[] {
 		`When everything above is done, write the JSON result to \`${ctx.resultPath}\`, exactly this shape:`,
 		"",
 		RESULT_SCHEMAS[step.kind],
+		...(step.quotaRecovery ? [
+			`Also REQUIRED in this fresh JSON: "quotaRecoveryToken": "${step.quotaRecovery.confirmationToken}", "quotaRecoveryEvidence": "<queries and observations, or the unresolved blocker>". This token is valid for this attempt only; never reuse a prior token.`,
+		] : []),
 		...(["train", "submit"].includes(step.kind) ? ["", CHECK_HELP] : []),
 		"",
 		"Only valid JSON in that file. The workflow continues only once it is valid; if you could not do the task, still write it with an honest summary (e.g. status failed).",
@@ -158,7 +168,9 @@ function body(step: Step, ctx: TaskContext): string[] {
 				"## Read",
 				`- ${W}/handoff/${str(i.solveKey)}.md (commit, command), the planned location: ${str(i.location)}, ${W}/resources.md, ${W}/usage.json.`,
 				"## Do",
-				i.location === "colab"
+				i.location === "colab" && step.quotaRecovery
+					? `- Colab recovery: do NOT run training or unconditionally ask the user to run it again. First inspect the user's downloaded zip and extracted outputs in ${W}/runs/r${r}/ against the original notebook, commit, proposal and handoff. Verify completion logs/markers and the expected weights, predictions and metrics are complete, readable and belong to this attempt. If completed local outputs are verified, write a fresh confirmed result with status completed, location colab and quotaRecoveryEvidence describing those checks; collection then verifies/organises those existing files. Otherwise return status needs_user with the specific missing outputs or unresolved evidence and the minimal user action. Never treat /run done alone as proof of completion.`
+					: i.location === "colab"
 					? `- Colab: do NOT run it. Write a notebook with placeholders (MINIO_ENDPOINT, MINIO_ACCESS_KEY, MINIO_SECRET_KEY, GITHUB_TOKEN, WANDB_API_KEY), the bootstrap (clone the commit, download data from MinIO, train with W&B) and a last cell zipping the outputs; write instructions saying to put the zip into ${W}/runs/r${r}/. Result: status needs_user with the message for the user.`
 					: i.location === "kaggle"
 						? "- Kaggle (Kaggle API): create a temporary PRIVATE dataset with the credentials (MinIO, GitHub token, W&B key, from environment variables) and a kernel containing only a bootstrap (read credentials → clone the commit → download data → train → write outputs), internet on. Push and start it. Result: status launched with check {kind: kaggle-kernel, slug, token}: token is the NAME of the variable holding the Kaggle API key you pushed with (in Pi's environment or the project's .env, e.g. kaggle_training_token1), never the key itself; the workflow checks the kernel, and the trainer later downloads and cleans up, with that key. Omit token only if you pushed with the plain `kaggle` CLI's own login. Several kernels: one {kind: command} check, a bash command run from the project folder that prints running|complete|failed on its last line (test it with your bash tool first; never put a key in it). Record the key's name in your handoff too. List the dataset and kernel in remoteResources."
