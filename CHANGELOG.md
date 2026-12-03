@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.19]
+
+- Removed Antigravity/AGY integration entirely: CLI runner/process containment helpers, dispatch, prompt/schema, inline review helpers and supported config options. Old `agyEnabled`/`agyModel` keys are ignored with a helpful warning. Researcher → critic → planner uses the existing two-turn default; explicit/snapshotted counts and single-review adoption remain supported. Anthropic/Fable and other agent models are unchanged.
+- Locked restart migration preserves completed reviews as history. Unfinished legacy reviews are explicitly bypassed as obsolete (never successful/consensus), with their original records journaled and files retained as evidence. Continue from the completed critic through remaining research turns or a closing summary/planner; never advance existing train/submit work or relax quota recovery. Missing/ambiguous critic history stops for inspection.
+- Legacy process leases/unresolved markers stop all continuation without deletion or spawning. Verify all prior processes/descendants have exited, manually clear remaining guards, restart Pi, then `/run resume`. Removed reviews cannot be approved/replayed via done/retry/recheck.
+- Fixed a process-guard bypass in user continuation commands: both legacy guards are checked under acquired ownership before done/retry/recheck/skip/resume/start/step/autoloop-on can mutate any step or evidence, including non-AGY training/submission and stopped workflows. Status, stop and autoloop-off remain available. Added byte-for-byte state/result/journal and quota-gate preservation regressions plus real-Pi command coverage.
+- Updated README and agent templates; replaced opt-in runner tests/E2E cases with old-config, restart migration, preserved history, lock/guard and no-false-consensus regressions. Existing training/submission quota regressions remain intact.
+
 ## [0.3.18]
 
 - Added opt-in AGY ideas review (`agyEnabled: false` by default), preserving legacy two-party counts and old critic JSON. Enabled debates snapshot mode/count, run researcher → critic → AGY for at most three cycles, and pass exact active proposal IDs including adoption handoffs.

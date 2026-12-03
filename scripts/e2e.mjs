@@ -111,29 +111,10 @@ export default function (pi) {
 `,
 );
 
-const FAKE_AGY = join(root, "fake-agy.mjs");
-writeFileSync(
-	FAKE_AGY,
-	`import { appendFileSync, readFileSync } from "node:fs";
-const args = process.argv.slice(2);
-const get = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : undefined; };
-if (get("--input-format") !== "stream-json" || get("--output-format") !== "stream-json" || !args.includes("--print=")) throw new Error("requires stream-json input/output and --print=");
-const resumed = readFileSync(${JSON.stringify(CALLS)}, "utf8").includes("agy:");
-if (resumed ? get("--conversation") !== "agy-e2e-conversation" : args.includes("--conversation")) throw new Error("first print starts new; resume requires explicit saved ID");
-let input = "";
-for await (const chunk of process.stdin) input += chunk;
-const messages = input.trim().split(/\\r?\\n/).map((line) => JSON.parse(line));
-if (messages.length !== 1) throw new Error("expected one prompt");
-const msg = messages[0].message;
-if (messages[0].event !== "user" || msg?.role !== "user" || typeof msg.content !== "string") throw new Error("expected AGY user event with string content");
-const task = msg.content;
-const m = /# Workflow step (\\S+)/.exec(task);
-if (!m || !task.includes("Exact expected active proposal IDs: [\\"proposal01\\"]") || task.includes("write the JSON result to")) throw new Error("invalid output-only review task");
-appendFileSync(${JSON.stringify(CALLS)}, "agy:" + m[1] + "\\n");
-const review = { summary: "carbon ok", verdicts: [{ proposal: "proposal01", verdict: "accepted" }], consensus: true };
-console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: JSON.stringify(review), conversation_id: get("--conversation") ?? "agy-e2e-conversation", usage: { input_tokens: 1000, output_tokens: 200 } } }));
-`,
-);
+// Tripwire only: the removed executable must never be invoked, even with old config/state.
+const FAKE_AGY = join(root, "removed-reviewer-tripwire.mjs");
+const AGY_INVOKED = join(root, "removed-reviewer-invoked");
+writeFileSync(FAKE_AGY, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(AGY_INVOKED)}, "BUG"); throw new Error("removed reviewer invoked");`);
 
 // ---- run pi -----------------------------------------------------------------------------------
 const quote = (a) => (/[\s"&|<>^]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
@@ -320,7 +301,7 @@ try {
 	await scenario("13. /run start (Kaggle URL): platform and slug from the URL, first step ready", ["+fake-agents", "--approve", "-p", "/run start https://www.kaggle.com/competitions/demo-comp --fresh"], (out) => [
 		["started", /workflow started for demo-comp \(kaggle\)\. First step: r0\.scout \(scout\)/.test(out)],
 		["state recorded", state().competition.slug === "demo-comp" && state().competition.platform === "kaggle" && statuses()["r0.scout"] === "pending"],
-		["workflow.json written with AGY disabled and implicit legacy count", JSON.parse(readFileSync(join(workflowDir, "workflow.json"), "utf8")).agyEnabled === false && JSON.parse(readFileSync(join(workflowDir, "workflow.json"), "utf8")).debateTurns === undefined],
+		["workflow.json exposes classic defaults, no removed options", !("agyEnabled" in JSON.parse(readFileSync(join(workflowDir, "workflow.json"), "utf8"))) && !("agyModel" in JSON.parse(readFileSync(join(workflowDir, "workflow.json"), "utf8"))) && JSON.parse(readFileSync(join(workflowDir, "workflow.json"), "utf8")).debateTurns === 2],
 	]);
 
 	await scenario("14. /step runs exactly one step (a new Pi process takes over the lock)", ["+fake-agents", "--approve", "-p", "/step"], (out) => [
@@ -333,7 +314,7 @@ try {
 		const s = statuses();
 		return [
 			["default legacy two-party debate, plan, solve ran in order", agentCalls().slice(1).join() === "researcher:r0.research.t1,critic:r0.critic.t1,researcher:r0.research.t2,critic:r0.critic.t2,planner:r1.plan,solver:r1.solve,trainer:r1.train"],
-			["AGY never invoked when disabled", !existsSync(join(workflowDir, "agy-session.json"))],
+			["removed reviewer never invoked", !existsSync(AGY_INVOKED) && !existsSync(join(workflowDir, "agy-session.json"))],
 			["Colab training waits for the user", s["r1.train"] === "waiting_user" && /needs you: Upload colab\/r1\.ipynb/.test(out)],
 			["autoloop stays on", state().autoloop === true],
 		];
@@ -440,18 +421,80 @@ try {
 		["journal has the reason", /"event":"user-skip-submission".*"reason":"Exact duplicate/.test(readFileSync(join(workflowDir, "journal.jsonl"), "utf8"))],
 	]);
 
-	// Opt in only for a NEW debate: the earlier scenarios proved the default legacy path.
-	writeFileSync(join(workflowDir, "workflow.json"), JSON.stringify({ agyEnabled: true }));
+	writeFileSync(join(workflowDir, "workflow.json"), JSON.stringify({ agyEnabled: true, agyModel: "old-model" }));
 	const beforeAgy = agentCalls().length;
-	await scenario("23. Opt-in AGY uses stdin JSON review, engine publishes it, then planner", ["+fake-agents", "--approve", "-p", "/run stop", "/run start agy-demo --fresh", "/autoloop on"], () => [
-		["three-way order", agentCalls().slice(beforeAgy).join() === "scout:r0.scout,researcher:r0.research.t1,critic:r0.critic.t1,agy:r0.agy.t1,planner:r1.plan,solver:r1.solve,trainer:r1.train"],
-		["canonical AGY JSON accepted", state().steps.find((s) => s.kind === "agy")?.result?.summary === "carbon ok" && existsSync(join(workflowDir, "results/r0.agy.t1.json"))],
-		["engine consensus", state().steps.find((s) => s.kind === "plan")?.input?.consensus === true],
-		["AGY headless conversation persisted", existsSync(join(workflowDir, "agy-session.json"))],
+	await scenario("23. Old AGY opt-in config is ignored with a warning", ["+fake-agents", "--approve", "-p", "/run stop", "/run start classic-demo --fresh", "/autoloop on"], (out) => [
+		["classic two-turn order", agentCalls().slice(beforeAgy).join() === "scout:r0.scout,researcher:r0.research.t1,critic:r0.critic.t1,researcher:r0.research.t2,critic:r0.critic.t2,planner:r1.plan,solver:r1.solve,trainer:r1.train"],
+		["helpful ignored-option warning", /agyEnabled is ignored.*removed/.test(out) && /agyModel is ignored.*removed/.test(out)],
+		["no reviewer step or CLI", !state().steps.some((s) => s.kind === "agy") && !existsSync(AGY_INVOKED)],
 	]);
-	await scenario("24. Later AGY review resumes the explicit saved conversation", ["+fake-agents", "--approve", "-p", "/run stop", "/run start agy-resume-demo --fresh", "/autoloop on"], () => [
-		["resumed review accepted", state().steps.find((s) => s.kind === "agy")?.status === "done"],
-		["conversation retained", existsSync(join(workflowDir, "agy-session.json")) && JSON.parse(readFileSync(join(workflowDir, "agy-session.json"), "utf8")).conversationId === "agy-e2e-conversation"],
+	const seedLegacy = (status) => {
+		const s = state();
+		s.status = "active"; s.autoloop = false; s.round = 0;
+		s.steps = s.steps.slice(0, 3);
+		const critic = s.steps[2];
+		critic.input = { ...critic.input, agyEnabled: true, debateTurns: 3, final: false };
+		critic.result = { summary: "disputed", verdicts: [{ proposal: "proposal01", verdict: "disputed" }], consensus: true };
+		const old = { key: "r0.agy.t1", kind: "agy", agent: "agy", round: 0, input: { ...critic.input }, status, retries: 2, createdAt: new Date().toISOString() };
+		if (status === "sleeping") old.wait = { reason: "retry", check: { kind: "command", command: "MUST_NOT_RUN" }, nextCheckAt: "2020-01-01T00:00:00Z", checkEverySec: 30 };
+		if (status === "waiting_user") old.userAction = "legacy failure";
+		const history = { ...old, key: "r0.agy.history", status: "done", result: { summary: "historical review", verdicts: [] } };
+		s.steps.push(history, old);
+		writeFileSync(join(workflowDir, "state.json"), JSON.stringify(s));
+		writeFileSync(join(workflowDir, "results/r0.agy.t1.json"), '{"summary":"unconfirmed evidence","consensus":true}');
+		return JSON.stringify(history);
+	};
+	for (const status of ["pending", "running", "sleeping", "waiting_user"]) {
+		const history = seedLegacy(status);
+		const before = agentCalls().length;
+		await scenario(`24.${status}. Restart migrates obsolete review, not its result`, ["+fake-agents", "--approve", "-p", "/run resume"], () => [
+			["obsolete step explicitly skipped, never done", state().steps.find((s) => s.key === "r0.agy.t1")?.status === "skipped" && !state().steps.find((s) => s.key === "r0.agy.t1")?.result],
+			["completed history unchanged", JSON.stringify(state().steps.find((s) => s.key === "r0.agy.history")) === history],
+			["continues from critic through remaining classic cycles", agentCalls().slice(before).join() === "researcher:r0.research.t2,critic:r0.critic.t2,researcher:r0.research.t3,critic:r0.critic.t3,planner:r1.plan,solver:r1.solve,trainer:r1.train"],
+			["no false consensus or removed CLI", state().steps.find((s) => s.kind === "plan")?.input.consensus !== true && !existsSync(AGY_INVOKED)],
+			["migration journal preserves original status", readFileSync(join(workflowDir, "journal.jsonl"), "utf8").split("\n").some((line) => line.includes('"event":"legacy-agy-bypassed"') && JSON.parse(line).evidence.status === status)],
+			["result file remains evidence", readFileSync(join(workflowDir, "results/r0.agy.t1.json"), "utf8") === '{"summary":"unconfirmed evidence","consensus":true}'],
+		]);
+	}
+	seedLegacy("running");
+	for (const file of ["agy-process-lease.json", "agy-process-unresolved.json"]) writeFileSync(join(workflowDir, file), '{"pid":123456,"reason":"test guard"}');
+	const beforeGuard = agentCalls().length;
+	const guardedState = readFileSync(join(workflowDir, "state.json"), "utf8");
+	await scenario("25. Process guards block restart without any spawning or guard deletion", ["+fake-agents", "--approve", "-p", "/run resume"], (out) => [
+		["resume rejected before any state mutation", readFileSync(join(workflowDir, "state.json"), "utf8") === guardedState],
+		["user must verify all descendants", /ALL descendants.*restart Pi.*\/run resume/.test(out)],
+		["no agents or removed CLI", agentCalls().length === beforeGuard && !existsSync(AGY_INVOKED)],
+		["both guards retained", ["agy-process-lease.json", "agy-process-unresolved.json"].every((file) => readFileSync(join(workflowDir, file), "utf8") === '{"pid":123456,"reason":"test guard"}')],
+	]);
+	for (const guard of ["agy-process-lease.json", "agy-process-unresolved.json"]) for (const stopped of [false, true]) {
+		// Disposable fixture only: each guard alone must block non-reviewer commands too.
+		for (const file of ["agy-process-lease.json", "agy-process-unresolved.json"]) rmSync(join(workflowDir, file), { force: true });
+		writeFileSync(join(workflowDir, guard), "guard evidence");
+		const s = state();
+		s.status = stopped ? "stopped" : "active"; s.autoloop = false;
+		s.stopReason = stopped ? "legacy process guard remains" : undefined;
+		const job = (kind) => ({ key: `r1.${kind}`, kind, agent: kind === "train" ? "trainer" : "submitter", round: 1, status: "waiting_user", createdAt: "2026-12-01T00:00:00Z", retries: 2,
+			input: { key: "original-key", reviewKey: "r1.review" }, userAction: "verify original work" });
+		s.steps = [job("train"), { ...job("submit"), quotaRecovery: { since: "2026-12-01T00:00:00Z", confirmationToken: "preserve-token" } }];
+		writeFileSync(join(workflowDir, "state.json"), JSON.stringify(s));
+		const before = readFileSync(join(workflowDir, "state.json"), "utf8");
+		const journal = readFileSync(join(workflowDir, "journal.jsonl"), "utf8");
+		const evidence = join(workflowDir, "results/r1.train.json");
+		writeFileSync(evidence, "unconfirmed evidence");
+		await scenario(`26.${guard}.${stopped}. Continuation commands cannot bypass process guard`, ["+fake-agents", "--approve", "-p",
+			"/run done r1.train", "/run retry r1.train", `/run recheck r1.train '{"kind":"command","command":"echo complete"}'`,
+			"/run done r1.submit", "/run retry r1.submit", "/run skip r1.submit decline", "/run resume", "/autoloop on", "/step", "/run start replacement --fresh",
+		], (out) => [
+			["all continuation commands rejected", (out.match(/legacy process guard remains/g) ?? []).length >= 10],
+			["state and quota gate unchanged", readFileSync(join(workflowDir, "state.json"), "utf8") === before],
+			["no transition or evidence archiving", readFileSync(join(workflowDir, "journal.jsonl"), "utf8") === journal && readFileSync(evidence, "utf8") === "unconfirmed evidence"],
+			["guard retained, no spawning", readFileSync(join(workflowDir, guard), "utf8") === "guard evidence" && agentCalls().length === beforeGuard && !existsSync(AGY_INVOKED)],
+		]);
+	}
+	await scenario("27. Status, disabling autoloop and stop remain available with a guard", ["+fake-agents", "--approve", "-p", "/run status", "/autoloop off", "/run stop"], (out) => [
+		["status and stop available", /Competition:/.test(out) && /stopped\. \/run resume continues/.test(out)],
+		["no continuation", state().status === "stopped" && !state().autoloop && state().steps[0].status === "waiting_user" && state().steps[1].quotaRecovery.confirmationToken === "preserve-token"],
+		["guard retained", readFileSync(join(workflowDir, "agy-process-unresolved.json"), "utf8") === "guard evidence"],
 	]);
 } finally {
 	server.close();

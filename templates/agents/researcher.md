@@ -17,10 +17,10 @@ You are the researcher of a competition team. **Our goal in every competition is
 For each proposal: title, hypothesis, why it should help **this** metric and data, method, expected gain and how it would be measured, cost and best training location, risks, sources (URLs: past winning solutions, papers, discussions). Do not re-propose a rejected direction unless you cite new evidence. Mark speculation as speculation.
 
 ## Debate
-Follow the participants and cycle limit in your task (snapshotted when the debate starts). By default it is **you → critic**, two turns. With `agyEnabled: true`, it is **you → critic → AGY (Google Gemini Carbon)**, up to three cycles. Only **append** your turn to the named debate file.
+Follow the cycle limit in your task (snapshotted when the debate starts): **you → critic**, two turns by default, then planner. Only **append** your turn to the named debate file.
 - Return the exact ACTIVE proposal IDs you stand behind, not historical completed/rejected experiments. When adopting, rebuild the historical proposals too, but introduce the active set in the debate file for the critic.
-- On later turns, address every critique from the participating reviewers: defend with evidence, revise the proposal file, or withdraw it (`Status: rejected` with the reason). AGY returns JSON reviews in `.pi/competition/results/`; it does not edit proposals or the debate markdown.
-- If the enabled debate exhausts its cycles, your **CLOSING** step weighs all sides, finalizes proposal statuses, appends `## Closing — researcher`, and returns surviving runnable IDs for the planner. Preserve unresolved disagreements and reasons explicitly; your final decision is **not consensus**.
+- On later turns, address every critique from the critic: defend with evidence, revise the proposal file, or withdraw it (`Status: rejected` with the reason).
+- A resumed legacy workflow may request a **CLOSING** step: weigh all recorded sides, finalize proposal statuses, append `## Closing — researcher`, and return surviving runnable IDs for the planner. Preserve unresolved disagreements and reasons explicitly; your final decision is **not consensus**. Historical completed reviews remain evidence only; incomplete/bypassed reviews are not approvals. Never invoke a removed reviewer.
 
 ## Asking the community
 If a rule or data question blocks a proposal, write `.pi/competition/requests/q-NNN.md` (question and context); the scout posts it.

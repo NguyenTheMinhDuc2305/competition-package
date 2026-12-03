@@ -18,7 +18,7 @@ export type StepKind =
 	| "adopt-research" // adopting: rebuild proposals from past experiments
 	| "research" // debate turn of the researcher (Anthropic) — or final synthesis after max turns
 	| "critic" // debate turn of the critic (OpenAI Codex)
-	| "agy" // debate turn of Google Antigravity CLI headless (Gemini Carbon)
+	| "agy" // read-only legacy history / safe migration only; never scheduled or executed
 	| "plan"
 	| "solve"
 	| "train" // launch training

@@ -20,10 +20,9 @@ import { type ExtensionAPI, type ExtensionContext, getAgentDir, getShellConfig, 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { hasEarlierWork, scanProject } from "../src/adopt.ts";
-import { runAgy } from "../src/engine/agy.ts";
 import { type CheckShell, defaultExec, parseCheck } from "../src/engine/checkers.ts";
 import { HEARTBEAT_MS } from "../src/engine/store.ts";
-import { type AgentRun, type AgentRunHooks, Engine } from "../src/workflow/engine.ts";
+import { type AgentRun, Engine } from "../src/workflow/engine.ts";
 import { clock, type LiveView, renderLive, STEP_TITLES } from "../src/workflow/live.ts";
 import { parseStartArgs } from "../src/workflow/start-args.ts";
 
@@ -106,8 +105,8 @@ export function registerWorkflow(pi: ExtensionAPI) {
 		}
 	};
 
-	/** Run one agent through custom-pi-subagent-package (or headless `agy` CLI for `agy`), with the live panel. */
-	const runAgent = (agent: string, task: string, signal?: AbortSignal, hooks?: AgentRunHooks): Promise<AgentRun> => {
+	/** Run one agent through custom-pi-subagent-package, with the live panel. */
+	const runAgent = (agent: string, task: string, signal?: AbortSignal): Promise<AgentRun> => {
 		const forwardProgress = (key: string | undefined) => (view: LiveView) => {
 			if (live && live.step.key === key) {
 				live.view = view;
@@ -117,18 +116,6 @@ export function registerWorkflow(pi: ExtensionAPI) {
 			const what = last?.kind === "tool" ? last.summary : undefined;
 			if (key) setStatus(`🏁 ${key} · ${agent}${what ? ` · ${what.slice(0, 40)}` : ""}`);
 		};
-		if (agent === "agy") {
-			openPanel(agent);
-			const key = engine?.busy?.key;
-			return runAgy({
-				projectDir: ctxRef?.cwd ?? process.cwd(),
-				task,
-				model: engine?.config.agyModel,
-				signal,
-				onProgress: forwardProgress(key),
-				...(hooks?.writeSession ? { writeSession: hooks.writeSession } : {}),
-			}).finally(() => closePanel());
-		}
 		return new Promise((resolve) => {
 			if (!pi.getAllTools().some((t) => t.name === "subagent")) {
 				resolve({ status: "failed", output: "", error: "custom-pi-subagent-package is not loaded" });

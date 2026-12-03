@@ -88,12 +88,9 @@ test("results: every step kind has a schema, and the contracts are enforced", ()
 	assert.ok(validateResult("train", { summary: "s", status: "needs_user", location: "colab", message: "run it" }).ok);
 	assert.ok(validateResult("critic", { summary: "s" }).ok, "legacy nonfinal result");
 	assert.ok(!validateResult("critic", { summary: "s" }, { final: true }).ok);
-	const noVerdicts = validateResult("critic", { summary: "s" }, { agyEnabled: true });
-	assert.ok(!noVerdicts.ok && /verdicts/.test(noVerdicts.error));
-	const badConsensus = validateResult("agy", { summary: "s", verdicts: [{ proposal: "p1", verdict: "changes_requested" }], consensus: true });
-	assert.ok(badConsensus.ok, "contradictory advisory flag cannot override engine-computed consensus");
+	assert.ok(validateResult("critic", { summary: "s" }, { agyEnabled: true }).ok, "removed flag does not change classic validation");
 	assert.ok(validateResult("critic", { summary: "s", verdicts: [{ proposal: "p1", verdict: "changes_requested" }], consensus: false }).ok);
-	assert.ok(validateResult("agy", { summary: "s", verdicts: [{ proposal: "p1", verdict: "accepted" }], consensus: true }).ok);
+	assert.equal(validateResult("agy", { summary: "s", verdicts: [{ proposal: "p1", verdict: "accepted" }], consensus: true }).ok, false);
 	const scored = validateResult("submit", { summary: "s", status: "scored" });
 	assert.ok(!scored.ok && /lb is required/.test(scored.error));
 	assert.ok(validateResult("submit", { summary: "blocked", status: "needs_user", message: "Reconnect BrowserMCP" }).ok);
@@ -108,18 +105,20 @@ test("workflow.json: defaults, valid overrides, invalid values reported", () => 
 		const path = join(dir, "workflow.json");
 		assert.deepEqual(loadConfig(path).config, DEFAULT_CONFIG);
 		assert.equal(DEFAULT_CONFIG.debateTurns, 2);
-		assert.equal(DEFAULT_CONFIG.agyEnabled, false);
+		assert.equal("agyEnabled" in DEFAULT_CONFIG, false);
 		writeFileSync(path, JSON.stringify({ agyEnabled: true }));
-		assert.equal(loadConfig(path).config.debateTurns, 3);
+		assert.equal(loadConfig(path).config.debateTurns, 2);
+		assert.match(loadConfig(path).problems[0]!, /agyEnabled is ignored.*removed/);
 		writeFileSync(path, JSON.stringify({ agyEnabled: true, debateTurns: 6 }));
-		assert.equal(loadConfig(path).config.debateTurns, 3);
-		assert.equal(DEFAULT_CONFIG.agyModel, "gemini-4-carbon-high");
+		assert.equal(loadConfig(path).config.debateTurns, 6);
+		assert.equal("agyModel" in DEFAULT_CONFIG, false);
 		writeFileSync(path, JSON.stringify({ debateTurns: 2, agyModel: "gemini-4-carbon-medium", discussionCheckHours: -1, stopAtRank1: "yes" }));
 		const { config, problems } = loadConfig(path);
 		assert.equal(config.debateTurns, 2);
-		assert.equal(config.agyModel, "gemini-4-carbon-medium");
+		assert.equal("agyModel" in config, false);
+		assert.ok(problems.some((p) => /agyModel is ignored.*removed/.test(p)));
 		assert.equal(config.discussionCheckHours, DEFAULT_CONFIG.discussionCheckHours);
-		assert.equal(problems.length, 2);
+		assert.equal(problems.length, 3);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

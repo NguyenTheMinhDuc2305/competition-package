@@ -25,7 +25,8 @@ function harness(scripts: Partial<Record<string, Script>>, exec: ExecRunner = as
 	let engine!: Engine;
 	const runAgent = async (agent: string, task: string): Promise<AgentRun> => {
 		const resultPath = /`(\.pi\/competition\/results\/([^`]+)\.json)`/.exec(task);
-		assert.ok(resultPath || agent === "agy", "Pi agents name a result file; AGY returns JSON");
+		assert.ok(resultPath, "agents name a result file");
+		assert.notEqual(agent, "agy", "removed reviewer cannot be dispatched");
 		const key = resultPath?.[2] ?? /# Workflow step (\S+)/.exec(task)![1]!;
 		const step = engine.step(key)!;
 		tasks.push({ agent, key, task });
@@ -39,7 +40,6 @@ function harness(scripts: Partial<Record<string, Script>>, exec: ExecRunner = as
 			const json = JSON.stringify(step.quotaRecovery ? {
 				...out, quotaRecoveryToken: step.quotaRecovery.confirmationToken, quotaRecoveryEvidence: "Checked prior work in the persistent session",
 			} : out);
-			if (agent === "agy") return { status: "done", output: json };
 			mkdirSync(join(dir, ".pi", "competition", "results"), { recursive: true });
 			writeFileSync(join(dir, resultPath![1]!), json);
 		}
@@ -52,10 +52,6 @@ function harness(scripts: Partial<Record<string, Script>>, exec: ExecRunner = as
 		dir,
 		tasks,
 		logs,
-		enableAgy() {
-			mkdirSync(join(dir, ".pi", "competition"), { recursive: true });
-			writeFileSync(join(dir, ".pi", "competition", "workflow.json"), JSON.stringify({ agyEnabled: true }));
-		},
 		get engine() {
 			return engine;
 		},
@@ -80,7 +76,6 @@ const happy: Partial<Record<string, Script>> = {
 	scout: () => SCOUT,
 	research: () => ({ summary: "ideas", proposals: ["proposal01"] }),
 	critic: () => ({ summary: "verdicts", verdicts: [{ proposal: "proposal01", verdict: "accepted" }], consensus: true }),
-	agy: () => ({ summary: "carbon ok", verdicts: [{ proposal: "proposal01", verdict: "accepted" }], consensus: true }),
 	plan: () => ({ summary: "run p01", action: "run", proposal: "proposal01", location: "kaggle", reason: "best idea" }),
 	solve: () => ({ summary: "implemented", commit: "abc123" }),
 	train: () => ({ summary: "launched", status: "launched", location: "kaggle", check: { kind: "kaggle-kernel", slug: "me/r1" }, checkEverySec: 600, remoteResources: ["dataset me/creds-r1", "kernel me/r1"] }),
@@ -107,14 +102,12 @@ test("a whole round: debate, plan, train on Kaggle (checker), collect, review, s
 		return { code: 1, stdout: "", stderr: "unexpected" };
 	};
 	const h = harness(happy, exec);
-	h.enableAgy();
 	try {
 		await h.engine.start({ name: "Comp", url: "https://www.kaggle.com/competitions/comp", platform: "kaggle", slug: "comp", adopt: false });
 		await runUntilIdle(h);
-		assert.deepEqual(h.keys(), ["r0.scout:done", "r0.research.t1:done", "r0.critic.t1:done", "r0.agy.t1:done", "r1.plan:done", "r1.solve:done", "r1.train:sleeping"]);
+		assert.deepEqual(h.keys(), ["r0.scout:done", "r0.research.t1:done", "r0.critic.t1:done", "r0.research.t2:done", "r0.critic.t2:done", "r1.plan:done", "r1.solve:done", "r1.train:sleeping"]);
 		assert.equal(h.engine.state!.competition.metricDirection, "max", "the scout's facts are recorded");
 		assert.equal(h.engine.state!.competition.deadline, "2027-02-01T00:00:00Z");
-		assert.match(h.tasks.find((t) => t.key === "r0.agy.t1")!.task, /AGY \(Google Gemini Carbon\)/);
 		assert.match(h.tasks[0]!.task, /\*\*Goal: rank 1 on the final \(private\) leaderboard\.\*\*/);
 		assert.ok(h.logs.includes("competition: ✓ r0.scout (scout) done after 0s: read — next: r0.research.t1 (researcher)"), "the end of each step is announced, with what comes next");
 		assert.ok(h.logs.some((l) => /^competition: ⏳ r1\.train \(trainer\) after 0s: training on kaggle; next check \d\d:\d\d$/.test(l)), "a launched training says when it is checked");
@@ -131,7 +124,7 @@ test("a whole round: debate, plan, train on Kaggle (checker), collect, review, s
 		kernel = "complete";
 		h.advance(601_000);
 		await runUntilIdle(h);
-		assert.deepEqual(h.keys().slice(6), ["r1.train:done", "r1.collect:done", "r1.review:done", "r1.submit:done", "r1.report:sleeping"]);
+		assert.deepEqual(h.keys().slice(7), ["r1.train:done", "r1.collect:done", "r1.review:done", "r1.submit:done", "r1.report:sleeping"]);
 		assert.match(h.tasks.find((t) => t.key === "r1.submit")!.task, /Idempotency key for this submission: \*\*comp-r1-a1\*\*/);
 
 		h.advance(301_000);
@@ -928,113 +921,18 @@ test("one Pi process drives a run: another live process is refused; a dead one i
 	}
 });
 
-test("adopting: facts are collected with code, then adopt-scout → adopt-research → critic → agy → plan", async () => {
+test("adopting: facts are collected with code, then adopt-scout → adopt-research → critic → plan", async () => {
 	const exec: ExecRunner = async (cmd) =>
 		cmd === "git" ? { code: 0, stdout: "abc1234 2026-11-01 first model\ndef5678 2026-11-10 lgbm", stderr: "" } : { code: 0, stdout: "fileName,date,description,status,publicScore\na.csv,2026-11-11,v1,complete,0.77\n", stderr: "" };
-	const h = harness({ ...happy, "adopt-scout": () => ({ ...SCOUT, pastSubmissions: 1 }), "adopt-research": () => ({ summary: "rebuilt", proposals: ["proposal01", "proposal02"] }), critic: () => ({ summary: "ok", verdicts: [{ proposal: "proposal01", verdict: "accepted" }, { proposal: "proposal02", verdict: "accepted" }], consensus: true }), agy: () => ({ summary: "ok", verdicts: [{ proposal: "proposal01", verdict: "accepted" }, { proposal: "proposal02", verdict: "accepted" }], consensus: true }) }, exec);
+	const h = harness({ ...happy, "adopt-scout": () => ({ ...SCOUT, pastSubmissions: 1 }), "adopt-research": () => ({ summary: "rebuilt", proposals: ["proposal01", "proposal02"] }), critic: () => ({ summary: "ok", verdicts: [{ proposal: "proposal01", verdict: "accepted" }, { proposal: "proposal02", verdict: "accepted" }], consensus: true }) }, exec);
 	try {
-		h.enableAgy();
 		await h.engine.start({ name: "Comp", platform: "kaggle", slug: "comp", adopt: true });
 		const facts = readFileSync(join(h.dir, ".pi", "competition", "adopt-facts.md"), "utf8");
 		assert.match(facts, /def5678 2026-11-10 lgbm/);
 		assert.match(facts, /\| a\.csv \| 2026-11-11 \| v1 \| complete \| 0\.77 \|/);
-		for (let n = 0; n < 5; n++) await h.engine.runOne();
-		assert.deepEqual(h.keys().slice(0, 5), ["r0.adopt-scout:done", "r0.adopt-research:done", "r0.critic.t1:done", "r0.agy.t1:done", "r1.plan:done"]);
+		for (let n = 0; n < 4; n++) await h.engine.runOne();
+		assert.deepEqual(h.keys().slice(0, 4), ["r0.adopt-scout:done", "r0.adopt-research:done", "r0.critic.t1:done", "r1.plan:done"]);
 		assert.match(h.tasks[0]!.task, /adopting a running competition — never overwrite or delete the user's files/);
-	} finally {
-		h.cleanup();
-	}
-});
-
-test("three-way consensus: AGY objection triggers round 2; converging in round 2 skips round 3 and goes straight to plan", async () => {
-	const h = harness({
-		...happy,
-		critic: () => ({ summary: "codex ok", verdicts: [{ proposal: "proposal01", verdict: "accepted" }], consensus: true }),
-		agy: ({ key }) =>
-			key === "r0.agy.t1"
-				? { summary: "leakage concern", verdicts: [{ proposal: "proposal01", verdict: "changes_requested" }], consensus: false }
-				: { summary: "fixed, agreed", verdicts: [{ proposal: "proposal01", verdict: "revised" }], consensus: true },
-	});
-	h.enableAgy();
-	try {
-		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
-		await runUntilIdle(h);
-		assert.deepEqual(h.keys().slice(0, 8), [
-			"r0.scout:done",
-			"r0.research.t1:done",
-			"r0.critic.t1:done",
-			"r0.agy.t1:done",
-			"r0.research.t2:done",
-			"r0.critic.t2:done",
-			"r0.agy.t2:done",
-			"r1.plan:done",
-		]);
-		assert.ok(!h.keys().some((k) => k.startsWith("r0.research.t3") || k.startsWith("r0.research.final")));
-		assert.match(h.tasks.find((t) => t.key === "r0.research.t2")!.task, /BOTH the critic \(OpenAI Codex\) and AGY \(Google Gemini Carbon\)/);
-		assert.match(h.tasks.find((t) => t.key === "r1.plan")!.task, /reached consensus/);
-	} finally {
-		h.cleanup();
-	}
-});
-
-test("three-way debate without consensus after 3 rounds: researcher (claude-fable-5-2) runs closing step before planner", async () => {
-	const h = harness({
-		...happy,
-		critic: () => ({ summary: "still disputed", verdicts: [{ proposal: "proposal01", verdict: "disputed" }], consensus: false }),
-		agy: () => ({ summary: "disputed", verdicts: [{ proposal: "proposal01", verdict: "disputed" }], consensus: false }),
-	});
-	h.enableAgy();
-	try {
-		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
-		await runUntilIdle(h);
-		assert.deepEqual(h.keys().slice(0, 12), [
-			"r0.scout:done",
-			"r0.research.t1:done",
-			"r0.critic.t1:done",
-			"r0.agy.t1:done",
-			"r0.research.t2:done",
-			"r0.critic.t2:done",
-			"r0.agy.t2:done",
-			"r0.research.t3:done",
-			"r0.critic.t3:done",
-			"r0.agy.t3:done",
-			"r0.research.final:done",
-			"r1.plan:done",
-		]);
-		assert.match(h.tasks.find((t) => t.key === "r0.research.final")!.task, /CLOSING \(you decide the proposals now; no further debate\)/);
-		assert.match(h.tasks.find((t) => t.key === "r1.plan")!.task, /researcher closed it/);
-	} finally {
-		h.cleanup();
-	}
-});
-
-test("three-way consensus rejects premature agreement if reviewers rejected an active proposal the researcher still defends", async () => {
-	const h = harness({
-		...happy,
-		research: ({ key }) => ({ summary: "ideas", proposals: key === "r0.research.t1" ? ["proposal01", "proposal02"] : ["proposal01"] }),
-		critic: ({ key }) =>
-			key === "r0.critic.t1"
-				? { summary: "drop p02", verdicts: [{ proposal: "proposal01", verdict: "accepted" }, { proposal: "proposal02", verdict: "rejected" }], consensus: true }
-				: { summary: "all agreed", verdicts: [{ proposal: "proposal01", verdict: "accepted" }], consensus: true },
-		agy: ({ key }) =>
-			key === "r0.agy.t1"
-				? { summary: "drop p02", verdicts: [{ proposal: "proposal01", verdict: "accepted" }, { proposal: "proposal02", verdict: "rejected" }], consensus: true }
-				: { summary: "all agreed", verdicts: [{ proposal: "proposal01", verdict: "accepted" }], consensus: true },
-	});
-	h.enableAgy();
-	try {
-		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
-		await runUntilIdle(h);
-		assert.deepEqual(h.keys().slice(0, 8), [
-			"r0.scout:done",
-			"r0.research.t1:done",
-			"r0.critic.t1:done",
-			"r0.agy.t1:done",
-			"r0.research.t2:done",
-			"r0.critic.t2:done",
-			"r0.agy.t2:done",
-			"r1.plan:done",
-		]);
 	} finally {
 		h.cleanup();
 	}

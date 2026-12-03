@@ -58,7 +58,7 @@ export const STEP_TITLES: Record<string, string> = {
 	"adopt-research": "rebuilding the proposals from past experiments",
 	research: "proposing directions (debate)",
 	critic: "challenging the proposals (Codex debate)",
-	agy: "reviewing proposals and critiques (AGY Gemini Carbon)",
+	agy: "removed reviewer (legacy history only)",
 	plan: "choosing the next experiment and where to train",
 	solve: "implementing the experiment",
 	train: "launching training",
