@@ -72,6 +72,7 @@ const answer = (key) => {
 	if (key.includes(".critic")) return { summary: "verdicts", verdicts: [{ proposal: "proposal01", verdict: "accepted" }], consensus: true };
 	if (key.includes(".plan")) return { summary: "run on colab", action: "run", proposal: "proposal01", location: "colab", reason: "needs a big GPU" };
 	if (key.includes(".solve")) return { summary: "implemented", commit: "abc123" };
+	if (key.includes(".train") && process.env.FAKE_TRAIN_LAUNCH) return { summary: "pushed the training job", status: "launched", location: "ssh", check: { kind: "command", command: "cat .pi/competition/fake-check.txt" }, checkEverySec: 600 };
 	if (key.includes(".train")) return { summary: "notebook ready", status: "needs_user", location: "colab", message: "Upload colab/r1.ipynb, fill the placeholders, run it, put the zip in .pi/competition/runs/" };
 	if (key.includes(".collect")) return { summary: "files verified", status: "ok", localPath: ".pi/competition/runs/r1", cv: 0.79, cleanup: { done: true, remaining: [] } };
 	if (key.includes(".review")) return { summary: "sound", verdict: "pass" };
@@ -496,6 +497,31 @@ try {
 		["no continuation", state().status === "stopped" && !state().autoloop && state().steps[0].status === "waiting_user" && state().steps[1].quotaRecovery.confirmationToken === "preserve-token"],
 		["guard retained", readFileSync(join(workflowDir, "agy-process-unresolved.json"), "utf8") === "guard evidence"],
 	]);
+
+	// ---- training reports in the main chat (no model, kept out of the model's context) ---------------
+	for (const file of ["agy-process-lease.json", "agy-process-unresolved.json"]) rmSync(join(workflowDir, file), { force: true });
+	env.FAKE_TRAIN_LAUNCH = "1";
+	const checkFile = join(workflowDir, "fake-check.txt");
+	writeFileSync(checkFile, ["epoch 3/10 loss 0.412 val_auc 0.801", "KAGGLE_API_TOKEN=KGAT_e2esecret0001", "ETA 1h10m", "running", ""].join("\n"));
+	await scenario("28. A launched training posts a START report into the chat (no model request)", ["+fake-agents", "--approve", "-p", "/run stop", "/run start report-demo --fresh", "/autoloop on", "/autoloop off"], (out, seen) => [
+		["training launched with a command check", state().steps.find((s) => s.key === "r1.train")?.status === "sleeping" && state().steps.find((s) => s.key === "r1.train")?.wait?.check?.kind === "command"],
+		["start report", /🚀 Training started · r1\.train · report-demo\r?\nproposal proposal01 · on ssh\r?\npushed the training job\r?\ncheck: command `cat \.pi\/competition\/fake-check\.txt` · every 10m00s\r?\nnext check \d\d:\d\d · started \d\d:\d\d/.test(out)],
+		["no model request for it", seen.length === 0],
+	]);
+	await scenario("29. A training check posts a PROGRESS report with the check's own lines, redacted; /run status shows the setting", ["+fake-agents", "--approve", "-p", "/run report-every 30m", "/run report-every default", "/run recheck r1.train", "/run status"], (out, seen) => [
+		["report-every accepted", /training progress reports: at most every 30m/.test(out) && /training progress reports: at every check/.test(out)],
+		["progress report with the check's lines", /⏳ Training progress · r1\.train · report-demo\r?\nstatus running · running for \d+[sm]\S* · next check \d\d:\d\d\r?\nepoch 3\/10 loss 0\.412 val_auc 0\.801\r?\nKAGGLE_API_TOKEN=\*\*\*\r?\nETA 1h10m/.test(out)],
+		["the key never shown", !out.includes("e2esecret0001")],
+		["status shows the report setting", /Training reports in the chat: at every check \(\/run report-every/.test(out)],
+		["no model request", seen.length === 0],
+	]);
+	writeFileSync(checkFile, ["epoch 10/10 loss 0.30 val_auc 0.830", "complete", ""].join("\n"));
+	await scenario("30. The check says complete: FINAL report, then collect is next", ["+fake-agents", "--approve", "-p", "/run recheck r1.train"], (out, seen) => [
+		["final report", /✅ Training finished · r1\.train · report-demo\r?\nstatus complete · ran \d+[sm]\S* · next: collect the results\r?\nepoch 10\/10 loss 0\.30 val_auc 0\.830/.test(out)],
+		["collect created", state().steps.find((s) => s.key === "r1.collect")?.status === "pending"],
+		["no model request", seen.length === 0],
+	]);
+	delete env.FAKE_TRAIN_LAUNCH;
 } finally {
 	server.close();
 	if (KEEP) console.log(`Kept: ${root}`);

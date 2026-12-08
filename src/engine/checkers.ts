@@ -9,9 +9,9 @@ import { delimiter, join } from "node:path";
 import type { CheckSpec } from "./types.ts";
 
 export type CheckOutcome =
-	| { state: "running"; detail?: string }
-	| { state: "complete"; detail?: string; data?: Record<string, unknown> }
-	| { state: "failed"; detail?: string }
+	| { state: "running"; detail?: string; report?: string }
+	| { state: "complete"; detail?: string; data?: Record<string, unknown>; report?: string }
+	| { state: "failed"; detail?: string; report?: string }
 	/** Could not tell (network, missing CLI): try again later. */
 	| { state: "unknown"; detail: string };
 
@@ -212,6 +212,66 @@ function subfolders(parent: string | undefined): string[] {
 
 /** Never let a key reach a message, the journal or the state file. */
 const scrub = (text: string, secret: string | undefined) => (secret ? text.split(secret).join("***") : text);
+
+// ---- report lines of a `command` check ----------------------------------------------------------------
+
+/** Bounds of the report a `command` check prints before its status line. */
+export const REPORT_MAX_LINES = 20;
+export const REPORT_MAX_BYTES = 2048;
+
+/**
+ * Secret values a check's output must never show: Kaggle keys in Pi's environment, and values of
+ * the project's .env whose names look like keys (token, key, secret, password). Short values are
+ * left alone (they would blank out ordinary words).
+ */
+export function knownSecrets(cwd: string | undefined, env: NodeJS.ProcessEnv = process.env): string[] {
+	// The same names in Pi's environment and in the project's .env (WANDB_API_KEY, DB_PASSWORD, …).
+	// Paths of tools and folders (KAGGLE_CLI, KAGGLE_CONFIG_DIR) are not secrets.
+	const secretName = (k: string) => /kaggle|token|key|secret|passw|credential/i.test(k) && !/(_CLI|_PATH|_DIR|_HOME)$/i.test(k);
+	const values = [
+		...Object.entries(env).filter(([k]) => secretName(k)).map(([, v]) => v),
+		...[...(cwd ? readDotEnv(cwd) : new Map<string, string>())].filter(([k]) => secretName(k)).map(([, v]) => v),
+	];
+	return [...new Set(values.filter((v): v is string => typeof v === "string" && v.length >= 8))].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * The Kaggle-key redaction of the checks, for text a check prints: every known secret value, plus
+ * anything that looks like a key (`KGAT_…`, `sk-ant-…`/`sk-…`, `hf_…`, `ghp_…` tokens, `"key": "…"` of
+ * kaggle.json, `SOME_TOKEN=…`).
+ */
+export function redactSecrets(text: string, secrets: readonly string[]): string {
+	let out = text;
+	for (const secret of secrets) out = scrub(out, secret);
+	return out
+		.replace(/\bKGAT_[A-Za-z0-9_-]+/g, "KGAT_***")
+		// API keys by their well-known shapes: Anthropic/OpenAI (sk-ant-…, sk-proj-…, sk-…), Hugging Face, GitHub.
+		.replace(/\bsk-ant-[A-Za-z0-9_-]+/g, "sk-ant-***")
+		.replace(/\bsk-(?!ant-)[A-Za-z0-9_-]{16,}/g, "sk-***")
+		.replace(/\b(hf|ghp|gho|github_pat)_[A-Za-z0-9_]{16,}/g, "$1_***")
+		.replace(/("key"\s*:\s*")[^"]+(")/gi, "$1***$2")
+		.replace(/\b([A-Za-z0-9_]*(?:token|secret|password|api_key|kaggle_key)[A-Za-z0-9_]*)=\S+/gi, "$1=***");
+}
+
+/**
+ * The report a `command` check printed: the lines before its last (status) line, without terminal
+ * colours, secrets redacted, at most REPORT_MAX_LINES lines and REPORT_MAX_BYTES bytes (the end
+ * is kept: the newest lines matter). Undefined when it printed nothing else.
+ */
+export function commandReport(stdout: string, secrets: readonly string[]): string | undefined {
+	const lines = stdout
+		.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "")
+		.split(/\r?\n/)
+		.map((l) => l.replace(/\r/g, "").trimEnd());
+	while (lines.length > 0 && !lines.at(-1)!.trim()) lines.pop();
+	lines.pop(); // the status line
+	while (lines.length > 0 && !lines[0]!.trim()) lines.shift();
+	let kept = lines.slice(-REPORT_MAX_LINES).map((l) => redactSecrets(l, secrets));
+	while (kept.length > 1 && Buffer.byteLength(kept.join("\n")) > REPORT_MAX_BYTES) kept = kept.slice(1);
+	let text = kept.join("\n");
+	if (Buffer.byteLength(text) > REPORT_MAX_BYTES) text = Buffer.from(text).subarray(-REPORT_MAX_BYTES).toString("utf8").replace(/^\uFFFD+/, "");
+	return text.trim() ? text : undefined;
+}
 /** Key removed, and the CLI's "outdated version" notice dropped (it is not the status). */
 const clean = (text: string, secret: string | undefined) =>
 	scrub(text, secret)
@@ -277,8 +337,13 @@ export async function runCheck(check: CheckSpec, exec: ExecRunner, options: Chec
 					? await exec(options.shell.shell, [...options.shell.args, check.command], { cwd: options.cwd })
 					: await exec(check.command, [], { shell: true, cwd: options.cwd });
 				const s = lastLine(r.stdout);
-				if (s === "complete" || s === "failed" || s === "running") return { state: s };
-				return { state: "unknown", detail: `unexpected output (exit ${r.code}): ${(r.stdout + r.stderr).trim().slice(0, 300)}` };
+				const secrets = knownSecrets(options.cwd);
+				if (s === "complete" || s === "failed" || s === "running") {
+					// Lines before the status line: the check's own report (epoch, loss, ETA …), shown as is.
+					const report = commandReport(r.stdout, secrets);
+					return { state: s, ...(report ? { report } : {}) };
+				}
+				return { state: "unknown", detail: redactSecrets(`unexpected output (exit ${r.code}): ${(r.stdout + r.stderr).trim().slice(0, 300)}`, secrets) };
 			}
 		}
 	} catch (error) {

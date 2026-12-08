@@ -21,7 +21,7 @@ for (const heartbeat of [false, true]) test(`${heartbeat ? "heartbeat exception"
 		const dispose = t.mock.method(Engine.prototype, "dispose");
 		t.mock.method(RunStore.prototype, "release", () => { throw new Error("release failure"); });
 		if (heartbeat) t.mock.method(RunStore.prototype, "heartbeat", () => { throw new Error("heartbeat failure"); });
-		registerWorkflow({ on: (name: string, handler: (...args: any[]) => any) => hooks.set(name, handler), registerCommand: () => {} } as unknown as ExtensionAPI);
+		registerWorkflow({ on: (name: string, handler: (...args: any[]) => any) => hooks.set(name, handler), registerCommand: () => {}, registerMessageRenderer: () => {} } as unknown as ExtensionAPI);
 		const ctx = { cwd: dir, hasUI: true, isIdle: () => true, ui: { setStatus: () => {}, setWidget: () => {}, notify: (m: string) => messages.push(m) } } as unknown as ExtensionContext;
 		await hooks.get("session_start")!({}, ctx);
 		if (heartbeat) t.mock.timers.tick(HEARTBEAT_MS);
@@ -40,4 +40,25 @@ for (const heartbeat of [false, true]) test(`${heartbeat ? "heartbeat exception"
 		t.mock.timers.reset();
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("the extension removes its report messages from the model's context and renders them compactly", () => {
+	const hooks = new Map<string, (...args: any[]) => any>();
+	const renderers = new Map<string, (...args: any[]) => any>();
+	registerWorkflow({
+		on: (name: string, handler: (...args: any[]) => any) => hooks.set(name, handler),
+		registerCommand: () => {},
+		registerMessageRenderer: (type: string, r: (...args: any[]) => any) => renderers.set(type, r),
+	} as unknown as ExtensionAPI);
+	const messages = [
+		{ role: "user", content: "go", timestamp: 1 },
+		{ role: "custom", customType: "competition-report", content: "⏳ Training progress · r1.train", display: true, timestamp: 2 },
+		{ role: "custom", customType: "something-else", content: "x", display: true, timestamp: 3 },
+	];
+	assert.deepEqual(hooks.get("context")!({ type: "context", messages }).messages.map((m: { timestamp: number }) => m.timestamp), [1, 3]);
+	assert.equal(hooks.get("context")!({ type: "context", messages: [messages[0]] }), undefined, "unchanged context is left alone");
+	const theme = { fg: (_c: string, t: string) => t };
+	const text = ["head", ...Array.from({ length: 10 }, (_, i) => `l${i}`)].join("\n");
+	const lines = renderers.get("competition-report")!({ role: "custom", customType: "competition-report", content: text, display: true, timestamp: 1 }, { expanded: false, outputPad: 0 }, theme).render(80).map((l: string) => l.trim()).filter(Boolean);
+	assert.deepEqual(lines, ["head", "l0", "l1", "l2", "l3", "l4", "l5", "… 4 more line(s)"]);
 });

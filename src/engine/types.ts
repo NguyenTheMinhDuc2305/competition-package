@@ -53,6 +53,10 @@ export interface WaitInfo {
 	lastCheck?: { at: string; outcome: string; detail?: string };
 	/** Consecutive checks that could not tell (network, CLI errors). */
 	checkErrors?: number;
+	/** Training: when the job was launched (reports say how long it has run). */
+	launchedAt?: string;
+	/** Training: when the last report was posted to the main chat (/run report-every). */
+	lastReportAt?: string;
 }
 
 export interface Step {

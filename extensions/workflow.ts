@@ -10,6 +10,10 @@
  *   /run resume                   continue a stopped workflow, automatically (Pi's own /resume is for sessions)
  *   /step                         run exactly one step now
  *   /autoloop [on|off]            keep running steps by itself (resumed when Pi starts)
+ *   /run report-every <d|off|default>  how often training progress is reported in the chat
+ *
+ * Training reports (start, progress at each check, final) are posted into the main chat as custom
+ * messages ("competition-report"): no model call, no turn, and removed from the model's context.
  *
  * Agents run through custom-pi-subagent-package (pi.events "subagents:run"): each keeps its own
  * session, model/account and MCP servers. Waiting (training, scores, quotas, discussion schedule)
@@ -17,6 +21,7 @@
  * at once.
  */
 import { type ExtensionAPI, type ExtensionContext, getAgentDir, getShellConfig, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { hasEarlierWork, scanProject } from "../src/adopt.ts";
@@ -24,6 +29,7 @@ import { type CheckShell, defaultExec, parseCheck } from "../src/engine/checkers
 import { HEARTBEAT_MS } from "../src/engine/store.ts";
 import { type AgentRun, Engine } from "../src/workflow/engine.ts";
 import { clock, type LiveView, renderLive, STEP_TITLES } from "../src/workflow/live.ts";
+import { REPORT_TYPE, type ReportMeta, withoutReports } from "../src/workflow/reports.ts";
 import { parseStartArgs } from "../src/workflow/start-args.ts";
 
 const PREFIX = "competition";
@@ -157,13 +163,42 @@ export function registerWorkflow(pi: ExtensionAPI) {
 		};
 	};
 
+	/**
+	 * A training report into the main chat: shown, never sent to the model (see the context handler),
+	 * and it never starts a turn. Idle: appended at once. While a turn streams: Pi appends it when the
+	 * turn ends (triggerTurn: false). Without a UI (pi -p) it is also printed. Errors reach the engine,
+	 * which logs them and carries on.
+	 */
+	const postReport = (text: string, meta: ReportMeta) => {
+		pi.sendMessage({ customType: REPORT_TYPE, content: text, display: true, details: meta }, { triggerTurn: false });
+		if (ctxRef && !ctxRef.hasUI) console.log(text);
+	};
+
 	const getEngine = (ctx: ExtensionContext): Engine => {
 		ctxRef = ctx;
 		if (!engine || engine.store.projectDir !== ctx.cwd) {
-			engine = new Engine({ projectDir: ctx.cwd, runAgent, exec: defaultExec, checkShell: bashFor(ctx), log: (m, level) => say(ctxRef, m, level) });
+			engine = new Engine({ projectDir: ctx.cwd, runAgent, exec: defaultExec, checkShell: bashFor(ctx), log: (m, level) => say(ctxRef, m, level), report: postReport });
 		}
 		return engine;
 	};
+
+	// ---- training reports in the main chat -------------------------------------------------------------
+
+	// Reports are for the user: keep them out of every model request (no tokens, no influence).
+	pi.on("context", (event) => {
+		const kept = withoutReports(event.messages);
+		return kept ? { messages: kept } : undefined;
+	});
+
+	// Compact view: the first line highlighted, up to 6 more lines (all when expanded).
+	pi.registerMessageRenderer(REPORT_TYPE, (message, { expanded }, theme) => {
+		const raw = typeof message.content === "string" ? message.content : message.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
+		const [head = "", ...rest] = raw.split("\n");
+		const shown = expanded ? rest : rest.slice(0, 6);
+		const more = rest.length - shown.length;
+		const body = [...shown.map((l) => theme.fg("muted", `  ${l}`)), ...(more > 0 ? [theme.fg("dim", `  … ${more} more line(s)`)] : [])];
+		return new Text([theme.fg("accent", head), ...body].join("\n"), 1, 0);
+	});
 
 	const startHeartbeat = () => {
 		if (heartbeat) return;
@@ -307,10 +342,10 @@ export function registerWorkflow(pi: ExtensionAPI) {
 
 	// ---- commands --------------------------------------------------------------------------------------
 
-	const RUN_SUBS = ["start", "status", "done", "retry", "skip", "recheck", "stop", "resume"];
+	const RUN_SUBS = ["start", "status", "done", "retry", "skip", "recheck", "stop", "resume", "report-every"];
 
 	pi.registerCommand("run", {
-		description: "Competition workflow: /run start <url|name> | status | done <step> | retry <step> | skip <submit-step> <reason> | recheck <step> [check JSON] | stop [--now] | resume",
+		description: "Competition workflow: /run start <url|name> | status | done <step> | retry <step> | skip <submit-step> <reason> | recheck <step> [check JSON] | stop [--now] | resume | report-every <duration|off|default>",
 		getArgumentCompletions: (prefix) => {
 			const words = prefix.split(/\s+/);
 			if (words.length <= 1) return RUN_SUBS.filter((s) => s.startsWith(words[0] ?? "")).map((s) => ({ value: s, label: s }));
@@ -325,6 +360,9 @@ export function registerWorkflow(pi: ExtensionAPI) {
 			const [sub = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
 			try {
 				switch (sub) {
+					case "report-every":
+						if (!rest[0]) return say(ctx, `${PREFIX}: usage: /run report-every <duration|off|default> (e.g. 30m, 2h; default = at every check; off = start and final reports only)`, "warning");
+						return say(ctx, `${PREFIX}: ${e.setReportEvery(rest[0])}`);
 					case "recheck": {
 						if (!rest[0]) return say(ctx, `${PREFIX}: usage: /run recheck <step> [check JSON, e.g. '{"kind":"command","command":"…"}']`, "warning");
 						// The check is the text after the step key (it may contain spaces), with optional quotes.
@@ -395,7 +433,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
 					case "resume":
 						return autoloop(ctx, true, "resumed");
 					default:
-						return say(ctx, `${PREFIX}: unknown /run ${sub}. Use: /run start | status | done <step> | retry <step> | skip <submit-step> <reason> | recheck <step> [check] | stop [--now] | resume`, "warning");
+						return say(ctx, `${PREFIX}: unknown /run ${sub}. Use: /run start | status | done <step> | retry <step> | skip <submit-step> <reason> | recheck <step> [check] | stop [--now] | resume | report-every <duration|off|default>`, "warning");
 				}
 			} catch (error) {
 				say(ctx, `${PREFIX}: ${errorText(error)}`, "error");

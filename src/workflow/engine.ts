@@ -20,7 +20,8 @@ import { randomUUID } from "node:crypto";
 import { type CheckOutcome, type CheckShell, type ExecRunner, parseCsv, runCheck } from "../engine/checkers.ts";
 import { readJson, RunStore, WORKFLOW_VERSION, writeFileAtomic } from "../engine/store.ts";
 import type { CheckSpec, Competition, RunState, Step, StepKind } from "../engine/types.ts";
-import { loadConfig, type WorkflowConfig, writeDefaultConfig } from "./config.ts";
+import { loadConfig, reportEveryText, setReportEvery, type WorkflowConfig, writeDefaultConfig } from "./config.ts";
+import { reportFormat, type ReportMeta } from "./reports.ts";
 import { appendProgress, type ProgressEntry, writeProgressDocs } from "./progress.ts";
 import { validateResult } from "./results.ts";
 import { clock, elapsed } from "./live.ts";
@@ -46,6 +47,11 @@ export interface EngineDeps {
 	log?: Log;
 	pid?: number;
 	isAlive?: (pid: number) => boolean;
+	/**
+	 * Post a training report to the main chat (in Pi: a custom message kept out of the model's
+	 * context). Optional; a throwing callback never affects the workflow.
+	 */
+	report?: (text: string, meta: ReportMeta) => void;
 }
 
 export const AGENT_OF: Record<Exclude<StepKind, "agy">, string> = {
@@ -79,6 +85,22 @@ const AGENT_BUSY = /is already running \(process \d+\)/;
 const STALE_CTX = /extension ctx is stale after session replacement or reload/;
 /** custom-multi-account-package: every account of the model's pool is cooling down (limit, billing, login). */
 const POOL_EXHAUSTED = /quota exceeded or unavailable on every account of pool "([^"]+)"/;
+/**
+ * custom-multi-account-package refused the agent run BEFORE any model request (project limits,
+ * usage threshold, every account cooling; the project waits in its queue): nothing ran.
+ * Disjoint from POOL_EXHAUSTED: that one says "quota exceeded or unavailable on every account".
+ */
+const ACCOUNT_WAIT = /no account available yet in pool "([^"]+)" \((.*)\); not started, retry in (\d+)s/;
+export const ACCOUNT_WAIT_MIN_SEC = 15;
+export const ACCOUNT_WAIT_MAX_SEC = 15 * 60;
+
+/** The queue's retry, from the refusal: pool, reason and seconds (clamped); undefined when it is not one. */
+export function accountWait(error: string): { pool: string; reason: string; waitSec: number } | undefined {
+	if (POOL_EXHAUSTED.test(error)) return undefined;
+	const m = ACCOUNT_WAIT.exec(error);
+	if (!m) return undefined;
+	return { pool: m[1]!, reason: m[2]!, waitSec: Math.min(Math.max(Number(m[3]), ACCOUNT_WAIT_MIN_SEC), ACCOUNT_WAIT_MAX_SEC) };
+}
 /** Bounds of the wait for a pool to have a usable account again. */
 const POOL_WAIT_MIN_SEC = 60;
 const POOL_WAIT_MAX_SEC = 6 * 3600;
@@ -124,6 +146,23 @@ export class Engine {
 	}
 	#log(message: string, level: "info" | "warning" | "error" = "info") {
 		this.#deps.log?.(message, level);
+	}
+	/**
+	 * Build and post a report. Building happens inside the guard too: a failure there (bad data in
+	 * an old state file) or in posting (e.g. a stale Pi context) is logged, never thrown, so it can
+	 * never keep a step from finishing.
+	 */
+	#report(build: () => string, meta: ReportMeta) {
+		if (!this.#deps.report || this.#disposed) return;
+		try {
+			this.#deps.report(build(), meta);
+		} catch (error) {
+			try {
+				this.#log(`competition: could not post the ${meta.kind} report of ${meta.step}: ${error instanceof Error ? error.message : String(error)}`, "warning");
+			} catch {
+				// logging is best effort too
+			}
+		}
 	}
 
 	get config(): WorkflowConfig {
@@ -419,6 +458,17 @@ export class Engine {
 			return;
 		}
 
+		// The account package refused to start the agent (its pool's queue, limits, every account
+		// cooling): nothing ran, so no side effects even for train/submit. A plain timed retry, not a
+		// failure and no quota recovery. (No early wake when the pool frees: /run resume, or the timer.)
+		const queued = run.status === "failed" ? accountWait(run.error ?? "") : undefined;
+		if (queued) {
+			this.#sleep(step, `waiting for an account of pool "${queued.pool}" (${queued.reason})`, { kind: "time" }, queued.waitSec);
+			this.#log(`competition: ${step.key}: no account available yet in pool "${queued.pool}" (${queued.reason}); ${step.agent} was not started and runs again at ${clock(step.wait!.nextCheckAt)} (not counted as a failure)`, "warning");
+			this.store.save(s, "account-wait", { step: step.key, pool: queued.pool, reason: queued.reason, waitSec: queued.waitSec });
+			return;
+		}
+
 		// Every account of the model's pool is at its limit for now (shared cooldowns): not this step's
 		// failure either. Wait until the first account is usable again, then run the agent again.
 		const quotaFailed = run.status === "failed" && POOL_EXHAUSTED.test(run.error ?? "");
@@ -571,6 +621,8 @@ export class Engine {
 				if (status === "launched") {
 					const check = r.check as CheckSpec;
 					this.#sleep(step, `training on ${r.location as string}`, check, (r.checkEverySec as number | undefined) ?? cfg.defaultCheckEverySec, undefined, r.deadline as string | undefined);
+					step.wait!.launchedAt = step.wait!.lastReportAt = this.#iso();
+					this.#report(() => reportFormat.start(step, s.competition.name, this.#now().getTime()), { kind: "start", step: step.key, round: step.round, status: "launched", nextCheckAt: step.wait!.nextCheckAt });
 					return;
 				}
 				if (status === "needs_user") {
@@ -932,6 +984,8 @@ export class Engine {
 		const external = step.kind === "train" && wait.check.kind !== "time";
 		if (outcome.state === "complete" || (outcome.state === "failed" && external)) {
 			if (external) {
+				// Final report: always posted (also with /run report-every off).
+				this.#report(() => reportFormat.progress(step, this.state!.competition.name, outcome, this.#now().getTime()), { kind: "final", step: step.key, round: step.round, status: outcome.state });
 				this.#done(step);
 				this.#add("collect", step.round, { ...this.#carry(step), trainKey: step.key, trainingFailed: outcome.state === "failed" });
 				this.#log(`competition: training ${outcome.state === "failed" ? "FAILED" : "finished"} (${step.key}); collecting the results`, outcome.state === "failed" ? "warning" : "info");
@@ -980,6 +1034,27 @@ export class Engine {
 		wait.nextCheckAt = this.#iso(Math.min(wait.checkEverySec, outcome.state === "unknown" ? soon : wait.checkEverySec) * 1000);
 		const seen = outcome.state === "unknown" ? `could not check (${outcome.detail.slice(0, 100)})` : `still running${outcome.detail ? ` (${outcome.detail.replace(/\s+/g, " ").slice(0, 100)})` : ""}`;
 		this.#log(`competition: ⏳ ${step.key} (${step.agent}): ${wait.reason} — ${seen} at ${clock(this.#now().getTime())}; next check ${clock(wait.nextCheckAt)}`);
+		if (external) this.#progressReport(step, outcome);
+	}
+
+	/** A periodic training report, as often as /run report-every allows. */
+	#progressReport(step: Step, outcome: CheckOutcome) {
+		const wait = step.wait!;
+		const every = this.config.reportEverySec;
+		if (every === "off") return;
+		const now = this.#now().getTime();
+		// A little slack: checks every 10m with reports every 30m must not drift to every 40m.
+		if (every !== undefined && wait.lastReportAt && now - Date.parse(wait.lastReportAt) < every * 1000 - 5000) return;
+		wait.lastReportAt = this.#iso();
+		this.#report(() => reportFormat.progress(step, this.state!.competition.name, outcome, now), { kind: "progress", step: step.key, round: step.round, status: outcome.state, nextCheckAt: wait.nextCheckAt });
+	}
+
+	/** /run report-every <duration|off|default>: how often training progress is reported. */
+	setReportEvery(arg: string): string {
+		if (this.#disposed) throw new Error("this workflow instance was closed; open Pi again");
+		const value = setReportEvery(this.store.path("workflow.json"), arg);
+		this.store.journal("report-every", { reportEverySec: value });
+		return `training progress reports: ${reportEveryText(value ?? undefined)}; start and final reports are always posted`;
 	}
 
 	/** Earliest time a sleeping step or the discussion schedule needs attention. */
@@ -1193,6 +1268,7 @@ export class Engine {
 		for (const x of by("sleeping")) lines.push(`⏳ ${x.key} (${x.agent}): ${x.wait?.reason} · next check ${t(x.wait?.nextCheckAt)}${x.wait?.lastCheck ? ` · last: ${x.wait.lastCheck.outcome}${x.wait.lastCheck.detail ? ` (${x.wait.lastCheck.detail.slice(0, 80)})` : ""}` : ""}`);
 		for (const x of by("pending")) lines.push(`▶ ${x.key} (${x.agent}) ready${x.error ? ` · last problem: ${x.error}` : ""}`);
 		for (const x of s.steps.filter((y) => y.status === "running" && y !== busy)) lines.push(`↻ ${x.key} (${x.agent}) was interrupted; runs again on /step or /run resume`);
+		lines.push(`Training reports in the chat: ${reportEveryText(this.config.reportEverySec)} (/run report-every <duration|off|default>)`);
 		if (s.discussionsNextAt) lines.push(`Next discussion check: ${t(s.discussionsNextAt)}${this.pendingRequests().length ? ` · ${this.pendingRequests().length} request(s) waiting` : ""}`);
 		const uncleaned = s.steps.filter((x) => (x.kind === "cleanup" || x.kind === "collect") && x.status === "waiting_user");
 		if (uncleaned.length) lines.push(`Not cleaned up yet: ${uncleaned.map((x) => x.key).join(", ")}`);

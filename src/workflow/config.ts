@@ -25,7 +25,16 @@ export interface WorkflowConfig {
 	defaultCheckEverySec: number;
 	/** Consecutive inconclusive checks (network, CLI errors) before asking the user. */
 	maxCheckErrors: number;
+	/**
+	 * Training progress reports in the main chat: at most one per this many seconds; undefined =
+	 * at every check; "off" = no progress reports (start and final reports are always posted).
+	 * `reportEverySec` in workflow.json (absent or null = every check); set with /run report-every.
+	 */
+	reportEverySec?: number | "off";
 }
+
+export const REPORT_EVERY_MIN_SEC = 60;
+export const REPORT_EVERY_MAX_SEC = 7 * 24 * 3600;
 
 export const DEFAULT_CONFIG: WorkflowConfig = {
 	debateTurns: 2,
@@ -39,7 +48,7 @@ export const DEFAULT_CONFIG: WorkflowConfig = {
 	maxCheckErrors: 6,
 };
 
-const LIMITS: Record<keyof WorkflowConfig, [number, number] | "boolean"> = {
+const LIMITS: Record<Exclude<keyof WorkflowConfig, "reportEverySec">, [number, number] | "boolean"> = {
 	debateTurns: [1, 6],
 	discussionCheckHours: [0.25, 24 * 7],
 	noImprovementRounds: [1, 50],
@@ -59,7 +68,12 @@ export function loadConfig(path: string): { config: WorkflowConfig; problems: st
 	for (const key of ["agyEnabled", "agyModel"]) {
 		if (key in raw) problems.push(`${key} is ignored: the AGY reviewer was removed; remove this key. Debates use researcher → critic (debateTurns defaults to 2).`);
 	}
-	for (const [key, limit] of Object.entries(LIMITS) as [keyof WorkflowConfig, (typeof LIMITS)[keyof WorkflowConfig]][]) {
+	if ("reportEverySec" in raw && raw.reportEverySec !== null) {
+		const v = raw.reportEverySec;
+		if (v === "off" || (typeof v === "number" && Number.isFinite(v) && v >= REPORT_EVERY_MIN_SEC && v <= REPORT_EVERY_MAX_SEC)) config.reportEverySec = v;
+		else problems.push(`reportEverySec must be "off", null (every check) or a number of seconds from ${REPORT_EVERY_MIN_SEC} to ${REPORT_EVERY_MAX_SEC}`);
+	}
+	for (const [key, limit] of Object.entries(LIMITS) as [keyof typeof LIMITS, (typeof LIMITS)[keyof typeof LIMITS]][]) {
 		if (!(key in raw)) continue;
 		const value = raw[key];
 		if (limit === "boolean") {
@@ -69,6 +83,56 @@ export function loadConfig(path: string): { config: WorkflowConfig; problems: st
 		else problems.push(`${key} must be a number from ${limit[0]} to ${limit[1]}`);
 	}
 	return { config, problems };
+}
+
+/** "30m", "2h", "1h30m", "90s", "45" (seconds) → seconds; undefined when not a duration. */
+export function parseDuration(text: string): number | undefined {
+	const t = text.trim().toLowerCase();
+	if (/^\d+$/.test(t)) return Number(t);
+	const m = /^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(t);
+	if (!m || !t || !(m[1] || m[2] || m[3] || m[4])) return undefined;
+	return Number(m[1] ?? 0) * 86400 + Number(m[2] ?? 0) * 3600 + Number(m[3] ?? 0) * 60 + Number(m[4] ?? 0);
+}
+
+/**
+ * /run report-every <duration|off|default>: writes reportEverySec into workflow.json, keeping every
+ * other key as the user wrote it. Returns the new value (null = every check).
+ */
+export function setReportEvery(path: string, arg: string): number | "off" | null {
+	const a = arg.trim().toLowerCase();
+	let value: number | "off" | null;
+	if (a === "off") value = "off";
+	else if (a === "default" || a === "every" || a === "each") value = null;
+	else {
+		const sec = parseDuration(a);
+		if (sec === undefined) throw new Error(`usage: /run report-every <duration|off|default>, e.g. 30m, 2h (not "${arg}")`);
+		if (sec < REPORT_EVERY_MIN_SEC || sec > REPORT_EVERY_MAX_SEC) throw new Error(`report-every must be from 1m to 7d (got ${arg})`);
+		value = sec;
+	}
+	// Never overwrite a file the user is editing (or broke): only a missing file starts from defaults.
+	let raw: Record<string, unknown>;
+	if (!existsSync(path)) raw = { ...DEFAULT_CONFIG };
+	else {
+		const parsed = readJson<unknown>(path);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			throw new Error("fix .pi/competition/workflow.json first: it is not a valid JSON object (nothing was changed)");
+		}
+		raw = parsed as Record<string, unknown>;
+	}
+	if (value === null) delete raw.reportEverySec;
+	else raw.reportEverySec = value;
+	writeFileAtomic(path, `${JSON.stringify(raw, null, 2)}\n`);
+	return value;
+}
+
+/** "every check", "at most every 30m", "off" — for /run status. */
+export function reportEveryText(value: number | "off" | undefined): string {
+	if (value === undefined) return "at every check";
+	if (value === "off") return "off (start and final reports only)";
+	const h = Math.floor(value / 3600);
+	const m = Math.floor((value % 3600) / 60);
+	const s = value % 60;
+	return `at most every ${[h ? `${h}h` : "", m ? `${m}m` : "", s ? `${s}s` : ""].join("") || "0s"}`;
 }
 
 export function writeDefaultConfig(path: string): boolean {

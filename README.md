@@ -14,8 +14,8 @@ The design, and the reasons behind each choice, are in [DESIGN.md](DESIGN.md).
 
 | Package (repository) | What it does | Needed here |
 |---|---|---|
-| custom-multi-account-package (`multi-account-package`) | Several logins per provider, account pools, automatic switch to the next account | yes |
-| custom-pi-subagent-package (`pi-subagent-package`) | Runs the agents: persistent sessions, models, accounts, MCP servers | yes, **0.4.0+** |
+| custom-multi-account-package (`multi-account-package`) | Several logins per provider, account pools, automatic switch to the next account | yes, **0.4.0+** for project limits and account waits |
+| custom-pi-subagent-package (`pi-subagent-package`) | Runs the agents: persistent sessions, models, accounts, MCP servers | yes, **0.4.3+** |
 | **custom-competition-package** (`competition-package`) — this one | `/init`, the eight agents, the durable workflow | — |
 
 ## Requirements
@@ -163,6 +163,7 @@ Each agent's full session is in the file `/agents` lists; open it with `pi --ses
 | `/run retry <step>` | Run a step's agent again (its earlier result is set aside) |
 | `/run skip <step> <reason>` | Explicitly skip **only a waiting submission after a passing review**; no submitter runs and no upload is attempted by this command. Records the user's reason, closes this round without a score, and prepares the next one. With autoloop on, the next round may start immediately; use `/autoloop off` first if you want to inspect it. Do not use `/run retry` plus a handoff note to request a skip; an agent may still submit. Check the platform's submission history if an earlier attempt might already have uploaded |
 | `/run recheck <step> [check]` | Watch a waiting job (training, submission) again: errors reset, first check now; nothing runs again. Optional new check as JSON, e.g. `'{"kind":"command","command":"bash .pi/competition/check.sh"}'` |
+| `/run report-every <duration\|off\|default>` | How often training progress is reported in the chat: e.g. `30m`, `2h`; `default` = at every check; `off` = no progress reports (the start and final reports are always posted). Saved as `reportEverySec` in `workflow.json` (refused, unchanged, if that file is not valid JSON); `/run status` shows it |
 | `/run stop [--now]` | Stop (`--now` also stops the agent working now) |
 | `/run resume` | Continue a stopped workflow (turns autoloop on) |
 
@@ -248,6 +249,32 @@ Idle user actions reload authoritative state under the acquired workflow lock, s
 
 The submitter submits by itself within the daily limit. Each submission has an idempotency key; after a crash the platform is checked before submitting again. When the limit is reached, the step sleeps until it resets. For **code competitions**, the submission notebook runs offline from a private weights dataset; both are **protected** and never cleaned up. Scores and ranks go to `docs/Progress.md` with charts.
 
+### Training reports in the chat
+
+A launched training is reported in your main chat, written by code from its check (no model call, no tokens, and the reports are removed from what any model sees):
+
+```text
+🚀 Training started · r3.train · demo-comp
+proposal proposal04 · on ssh
+check: command `bash .pi/competition/check-r3.sh` · every 15m00s
+next check 14:20 · deadline 2026-12-09 06:00 · started 14:05
+
+⏳ Training progress · r3.train · demo-comp
+status running · running for 1h15m · next check 15:35
+epoch 7/20 · loss 0.412 · val AUC 0.801 · ETA 2h10m
+
+✅ Training finished · r3.train · demo-comp
+status complete · ran 3h20m · next: collect the results
+```
+
+- **Start** when the trainer reports the job launched; **progress** at each check (status running, complete, failed or unknown, time since launch, next check); **final** when the check says complete or failed.
+- A `command` check's lines before its status line are its own report, shown as is: the last 20 lines, at most 2 KB, with secrets redacted: values of secret-looking variables in Pi's environment and the project's `.env` (names containing kaggle, token, key, secret, passw or credential, e.g. `WANDB_API_KEY`), `KGAT_…`, `sk-ant-…`/`sk-…`, `hf_…`, `ghp_…` tokens and `…_TOKEN=…` assignments. The trainer writes such checks (epoch, loss, metric, ETA). Kaggle-kernel and SSH-marker checks report what they saw (kernel status, marker file).
+- `/run report-every 30m` limits progress reports to one per 30 minutes; `off` keeps only start and final. Reports are custom chat messages: they never start a turn (while one runs, they appear when it ends). If posting fails (e.g. after `/reload`), the workflow logs it and carries on.
+
+### Waiting for an account (multi-account queue)
+
+With custom-multi-account-package's project limits, usage threshold or when every account of a pool is cooling down, the agent is **not started** and the step gets `no account available yet in pool "<pool>" (<reason>); not started, retry in <N>s`. The step then simply sleeps that long (15 s to 15 min) and runs its agent again: not counted as a failure, no quota recovery and no evidence moving (nothing ran, so this holds for training and submission steps too). The journal records `account-wait` with pool, reason and wait. There is no early wake when an account frees sooner: the timed retry is the queue's retry (`/run retry <step>` tries at once). This is different from `quota exceeded or unavailable on every account of pool …`, which happens during a run and keeps the quota-recovery safeguards above.
+
 ### Waiting
 
 Waiting never costs model calls: a sleeping step has a checker (Kaggle kernel status, Kaggle submission score, SSH marker files, a command, or a time) run on a timer **inside Pi**. A command check runs in the same bash as Pi's `bash` tool (`shellPath` in settings, else Git Bash on Windows), from the project folder, so it behaves as when the agent tried it. While your own chat turn runs, agents are not started; the timer looks again shortly.
@@ -303,6 +330,7 @@ Existing projects: after updating/reloading the extension, use `/init --force` t
 | An agent waits `busy with another run of its session` | Another run of the same agent (another window, or a run still finishing) holds its session; the step waits and is not counted as a failure |
 | `could not check … Authentication required to call the Kaggle API` | The check calls the plain `kaggle` CLI, which has no login in Pi's environment: the key the kernel was pushed with lives elsewhere (e.g. `kaggle_training_token1` in the project's `.env`). The kernel keeps running: **do not `/run done` or `/run retry`**. Name that key in the check: `/run recheck <step> '{"kind":"kaggle-kernel","slug":"user/kernel","token":"kaggle_training_token1"}'`. From 0.3.13 the trainer records the key's name itself |
 | `could not check (Permission 'kernels.get' was denied …)` | The key named in `token` belongs to another Kaggle account than the kernel; name the key of the account that pushed it (`/run recheck` as above) |
+| A step waits with `waiting for an account of pool "…" (project limit reached; queue position 2)` | custom-multi-account-package refused to start the agent (project limits, usage threshold, every account cooling); its project waits in the pool's queue. The step retries by itself after the given time; nothing ran, nothing to confirm. To give it a slot: raise the limit (`/label-account <account> projects <n>`), or wait for another project's agents to finish |
 | A step waits with `every account of pool "…" is at its limit` | All accounts of the agent's model are on cooldown (limit, billing). The step runs again by itself when the first one is usable (time in the message, `/pool` shows the cooldowns); nothing to do. To use an account sooner (topped up): `/pool reset <pool>` (or `/pool clear`), then `/run retry <step>` |
 | A step `failed 3 times: the agent failed: This extension ctx is stale after session replacement or reload` | A Pi window started before 0.3.10 kept its old workflow running after `/reload`, beside the new one. Close that Pi window completely and start it again (an update alone does not remove the old one from memory). Since 0.3.16 such a left-over instance stops at once without recording a failure. The steps it parked stay with you: `/run retry <step>`, or for a submission you do not want, `/run skip <step> <reason>` |
 | `could not check (kaggle: command not found)` | The `kaggle` CLI is not installed where the workflow looks: set `KAGGLE_CLI` to its full path before starting Pi, or install it in the project's `.venv` |
