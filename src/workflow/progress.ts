@@ -10,6 +10,8 @@ import type { Competition } from "../engine/types.ts";
 export interface ProgressEntry {
 	at: string;
 	round: number;
+	/** Experiment of the round (rounds of the round loop). */
+	exp?: number;
 	proposal?: string;
 	cv?: number;
 	lb: number;

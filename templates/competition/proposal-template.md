@@ -11,10 +11,10 @@
 - Sources: URLs
 
 ## Results
-- CV: … (per fold: …)
+- CV: … (per fold: …; computed with the shared scoring command of docs/Evaluation.md)
 - LB: …, rank … → …
 - W&B: <link>
-- Local results: .pi/competition/runs/rN/
+- Local results: .pi/competition/runs/rN/eK/ (K = the experiment of round N)
 
 ## Insights
 - What worked, what did not, why, what to try next

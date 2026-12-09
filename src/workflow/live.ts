@@ -56,10 +56,12 @@ export const STEP_TITLES: Record<string, string> = {
 	scout: "reading the competition, downloading and processing the data",
 	"adopt-scout": "documenting the existing work and the competition",
 	"adopt-research": "rebuilding the proposals from past experiments",
+	validation: "building the shared evaluation standard (validation split, scoring command)",
+	"validation-review": "verifying the evaluation standard",
 	research: "proposing directions (debate)",
 	critic: "challenging the proposals (Codex debate)",
 	agy: "removed reviewer (legacy history only)",
-	plan: "choosing the next experiment and where to train",
+	plan: "ordering the round's experiments and where to train",
 	solve: "implementing the experiment",
 	train: "launching training",
 	collect: "downloading and checking the results, cleaning up",
@@ -67,7 +69,7 @@ export const STEP_TITLES: Record<string, string> = {
 	review: "reviewing the results",
 	submit: "submitting",
 	report: "reading the score and rank",
-	discussions: "checking the discussions",
+	discussions: "reading the discussions (once per round)",
 };
 
 export function renderLive(step: LiveStep, view: LiveView | undefined, startedAt: number, now: number): string[] {

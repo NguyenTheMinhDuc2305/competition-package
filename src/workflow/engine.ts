@@ -3,10 +3,25 @@
  * Pi: custom-pi-subagent-package's subagents:run channel), which writes a JSON result; the engine
  * records the step as done only when that result is valid, then creates the next steps.
  *
- *   round 0   scout (or adopt-scout → adopt-research) → researcher ⇄ critic debate → plan
- *   round N   plan → solve → train ⏳ → collect → [cleanup] → review → submit → [report ⏳] → plan N+1
- *             failed training / failed review → solve again (bounded), else the round is abandoned
- *   schedule  discussions (scout) every few hours, or at once when an agent wrote a request
+ *   round 0   scout (or adopt-scout) → evaluation standard: validation (solver) → validation-review (reviewer)
+ *             [adopting: → adopt-research → critic]
+ *   round N   discussions (scout, once; not in the first round) → researcher ⇄ critic debate ending
+ *             with proposalsPerRound runnable proposals → plan (orders them, assigns locations)
+ *             → experiments e1..eK, strictly one after another:
+ *                 solve → train ⏳ → collect → [cleanup] → review → submit → [report ⏳]
+ *               a fixable problem → solve again (bounded); invalid / nothing to fix → the experiment
+ *               is closed and the next one starts; busy GPUs → the training step waits; a submission
+ *               stopped by the daily limit waits for the reset while the next experiment runs
+ *             → round summary (best LB of the round counts for the no-improvement rules) → round N+1
+ *
+ * A score that is not there at once is looked for every scoreCheckMinutes (the submitter's code
+ * check when it gave one: no model), for scoreCheckMaxHours at most. deadlineNoticeDays before the
+ * final deadline the user is told once and decides (/run deadline continue | final | stop): until
+ * then what is in progress finishes and no new experiment or round starts.
+ *
+ * There is no timed schedule: the scout reads the forum once per round, and requests it did not
+ * handle wait for the next round. Steps created before this loop (rN.<kind>, no `exp`) finish their
+ * round with the old one-experiment semantics; the next round uses the loop.
  *
  * Durable: state.json + journal.jsonl are written before and after every agent run; a step found
  * "running" after a crash is re-run, unless its valid result was already written (never autoaccepted
@@ -14,16 +29,17 @@
  * scores, quotas, retry backoff) is a "sleeping" step with a checker: plain commands, no model.
  * No Pi imports.
  */
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { type CheckOutcome, type CheckShell, type ExecRunner, parseCsv, runCheck } from "../engine/checkers.ts";
 import { readJson, RunStore, WORKFLOW_VERSION, writeFileAtomic } from "../engine/store.ts";
-import type { CheckSpec, Competition, RunState, Step, StepKind } from "../engine/types.ts";
+import type { CheckSpec, Competition, DeadlineNotice, EvaluationState, ExperimentInfo, RoundInfo, RunState, Step, StepKind } from "../engine/types.ts";
 import { loadConfig, reportEveryText, setReportEvery, type WorkflowConfig, writeDefaultConfig } from "./config.ts";
-import { reportFormat, type ReportMeta } from "./reports.ts";
-import { appendProgress, type ProgressEntry, writeProgressDocs } from "./progress.ts";
-import { validateResult } from "./results.ts";
+import { localTime, reportFormat, type ReportMeta, timeLeft } from "./reports.ts";
+import { appendProgress, type ProgressEntry, readProgress, writeProgressDocs } from "./progress.ts";
+import { experimentsOf, validateResult } from "./results.ts";
+import { evaluationLine, experimentsLine, submissionKey, TERMINAL } from "./rounds.ts";
 import { clock, elapsed } from "./live.ts";
 import { buildTask } from "./tasks.ts";
 import { verifiedFailedCollection } from "./collection.ts";
@@ -48,8 +64,9 @@ export interface EngineDeps {
 	pid?: number;
 	isAlive?: (pid: number) => boolean;
 	/**
-	 * Post a training report to the main chat (in Pi: a custom message kept out of the model's
-	 * context). Optional; a throwing callback never affects the workflow.
+	 * Post a report to the main chat: training, submissions and scores, the deadline notice (in Pi:
+	 * a custom message kept out of the model's context). Optional; a throwing callback never affects
+	 * the workflow.
 	 */
 	report?: (text: string, meta: ReportMeta) => void;
 }
@@ -59,6 +76,8 @@ export const AGENT_OF: Record<Exclude<StepKind, "agy">, string> = {
 	"adopt-scout": "scout",
 	discussions: "scout",
 	"adopt-research": "researcher",
+	validation: "solver",
+	"validation-review": "reviewer",
 	research: "researcher",
 	critic: "critic",
 	plan: "planner",
@@ -119,8 +138,36 @@ export function poolWaitSec(error: string): number | undefined {
 	// A little after the cooldown ends, so the account is free when the step runs again.
 	return Math.min(Math.max(Math.min(...secs) + 30, POOL_WAIT_MIN_SEC), POOL_WAIT_MAX_SEC);
 }
-const REPORT_CHECK_SEC = 300;
 const UNKNOWN_RECHECK_SEC = 120;
+/** Busy training resources (trainer status blocked): when to look again without a hint, and the bounds of a hint. */
+const BLOCKED_DEFAULT_SEC = 30 * 60;
+const BLOCKED_MIN_SEC = 60;
+const BLOCKED_MAX_SEC = 6 * 3600;
+/**
+ * Timed re-runs without progress (see #rerunLater): an agent that answers "later" is run again, but
+ * never sooner than a minimum wait, and not for ever. Whatever time the agent names (a reset time
+ * in the past, a date without a time) cannot make its step spin.
+ */
+export const LIMIT_MIN_SEC = 30 * 60; // "daily submission limit reached": never look again sooner
+const LIMIT_MAX_SEC = 48 * 3600;
+/** The Nth "limit reached" in a row (or this long in total) asks the user instead of waiting again. */
+export const LIMIT_MAX_COUNT = 3;
+const LIMIT_MAX_TOTAL_MS = 48 * 3_600_000;
+export const PLAN_WAIT_MIN_SEC = 15 * 60;
+const PLAN_WAIT_MAX_SEC = 14 * 24 * 3600;
+export const PLAN_WAIT_MAX_COUNT = 5;
+const PLAN_WAIT_MAX_TOTAL_MS = 14 * 24 * 3_600_000;
+const DAY_MS = 86_400_000;
+/** The answers to the deadline notice (/run deadline <choice>). */
+export const DEADLINE_CHOICES = ["continue", "final", "stop"] as const;
+const DEADLINE_COMMANDS = "/run deadline continue | final | stop";
+/** Finished discussion steps kept in state.json; older ones go to archive/discussions.jsonl. */
+export const DISCUSSIONS_KEPT = 20;
+/** Compact only when at least this many more have piled up (not on every tick). */
+const DISCUSSIONS_SLACK = 5;
+
+/** Experiment of the round loop a step belongs to; undefined for steps created before it. */
+const expOf = (step: Step): number | undefined => (typeof step.input.exp === "number" ? step.input.exp : undefined);
 
 export class Engine {
 	readonly store: RunStore;
@@ -221,6 +268,7 @@ export class Engine {
 			updatedAt: now,
 			competition: { name: options.name, platform: options.platform, ...(options.url ? { url: options.url } : {}), ...(options.slug ? { slug: options.slug } : {}) },
 			status: "active",
+			loop: 2,
 			autoloop: false,
 			adopt: options.adopt,
 			round: 0,
@@ -262,8 +310,10 @@ export class Engine {
 
 	#add(kind: Exclude<StepKind, "agy">, round: number, input: Record<string, unknown>, name?: string, extra: Partial<Step> = {}): Step {
 		const base = `r${round}.${name ?? kind}`;
-		let key = base;
-		for (let n = 2; this.state!.steps.some((s) => s.key === key); n++) key = `${base}.${n}`;
+		// Keys of archived (compacted) steps are never used again: continue after the highest one.
+		const archived = this.state!.archivedKeys?.[base] ?? 0;
+		let key = archived > 0 ? `${base}.${archived + 1}` : base;
+		for (let n = Math.max(2, archived + 2); this.state!.steps.some((s) => s.key === key); n++) key = `${base}.${n}`;
 		// Never propagate removed options from legacy input snapshots to new steps.
 		const { agyEnabled: _enabled, agyModel: _model, ...currentInput } = input;
 		const step: Step = { key, kind, agent: AGENT_OF[kind], round, input: currentInput, status: "pending", createdAt: this.#iso(), retries: 0, ...extra };
@@ -317,6 +367,10 @@ export class Engine {
 	#requeue(step: Step) {
 		// After a busy agent, the other run may have written this step's result: keep it (see #runStep).
 		if (!step.agentBusy || step.quotaRecovery) this.store.staleResult(step);
+		// A score check survives the agent run it wakes: if the submitter still answers "pending",
+		// the step goes back to this check, not to a bare "ask the agent again".
+		const was = step.wait ?? step.parkedWait;
+		if (step.kind === "report" && was && was.check.kind !== "time") step.input = { ...step.input, scoreCheck: was.check, scoreCheckEverySec: was.checkEverySec };
 		step.status = "pending";
 		delete step.wait;
 		delete step.userAction;
@@ -336,10 +390,13 @@ export class Engine {
 	nextRunnable(): Step | undefined {
 		const s = this.state;
 		if (!s || s.status !== "active" || this.#busy || this.#ticking || this.#disposed) return undefined;
+		// In the order the steps were created: a submission that waited for the daily limit (or a
+		// score to read) runs between the steps of the experiment that started after it.
+		// While the workflow is ending (deadline), only downloads and cleanups still run.
+		const allowed = (x: Step) => !s.draining || x.kind === "collect" || x.kind === "cleanup";
 		return (
-			s.steps.find((x) => x.status === "running") ?? // interrupted by a crash or close
-			s.steps.find((x) => x.status === "pending" && x.kind === "discussions") ??
-			s.steps.find((x) => x.status === "pending")
+			s.steps.find((x) => x.status === "running" && allowed(x)) ?? // interrupted by a crash or close
+			s.steps.find((x) => x.status === "pending" && allowed(x))
 		);
 	}
 
@@ -355,6 +412,7 @@ export class Engine {
 		const step = this.nextRunnable();
 		if (!step) return undefined;
 		await this.#runStep(step);
+		if (!this.#disposed && this.state?.status === "active" && this.state.draining && this.#finishDrain()) this.store.save(this.state, "deadline");
 		return step;
 	}
 
@@ -413,6 +471,7 @@ export class Engine {
 			resultPath: `.pi/competition/results/${step.key}.json`,
 			interrupted,
 			...(step.kind === "discussions" ? { requests: this.pendingRequests() } : {}),
+			...(step.kind === "review" ? { progress: readProgress(this.store.path("progress.json")) } : {}),
 		});
 		this.#busy = step;
 		this.#abort = new AbortController();
@@ -535,6 +594,9 @@ export class Engine {
 	#fail(step: Step, problem: string) {
 		step.retries++;
 		step.error = problem;
+		// A failure is not "resources busy" or "limit reached" any more. (The time a score has been
+		// awaited goes on counting: a failed look does not give it another scoreCheckMaxHours.)
+		if (step.rewait?.kind !== "score") delete step.rewait;
 		this.store.staleResult(step);
 		if (step.retries <= this.config.maxStepRetries) {
 			const backoff = RETRY_BASE_SEC * 2 ** (step.retries - 1);
@@ -548,6 +610,7 @@ export class Engine {
 	#done(step: Step) {
 		step.status = "done";
 		step.endedAt = this.#iso();
+		delete step.rewait;
 		delete step.wait;
 		delete step.userAction;
 		delete step.parkedWait;
@@ -558,6 +621,10 @@ export class Engine {
 		step.result = r;
 		const i = step.input;
 		const cfg = this.config;
+		const exp = expOf(step);
+		// "Run me again later" counts only while it repeats: any other result starts afresh.
+		const rewait = step.rewait;
+		delete step.rewait;
 		switch (step.kind) {
 			case "scout":
 			case "adopt-scout": {
@@ -568,9 +635,49 @@ export class Engine {
 				c.codeCompetition = r.codeCompetition as boolean;
 				if (typeof r.deadline === "string") c.deadline = r.deadline;
 				if (typeof r.dailySubmissionLimit === "number") c.dailySubmissionLimit = r.dailySubmissionLimit;
-				s.discussionsNextAt = this.#iso(cfg.discussionCheckHours * 3_600_000);
-				if (step.kind === "scout") this.#startDebate(0, false);
-				else this.#add("adopt-research", 0, { ...this.#debateSettings(), turn: 1, debate: "" });
+				this.#deadlineNotice(); // the deadline is known now: it may already be close
+				// Before any idea is judged: the shared evaluation standard (validation split + one scoring command).
+				this.#add("validation", 0, { attempt: 1 });
+				return;
+			}
+			case "validation": {
+				this.#done(step);
+				const attempt = Number(i.attempt ?? 1);
+				if (r.status === "unavailable") {
+					this.#setEvaluation({ mode: "unavailable", reason: r.reason as string, builtBy: step.key });
+					this.#log(`competition: no shared evaluation standard (${r.reason as string}); reviews judge each experiment on its own validation. To try again later: /run validation rebuild`, "warning");
+					this.#afterValidation(step.round);
+				} else this.#add("validation-review", step.round, { validationKey: step.key, attempt }, attempt > 1 ? `validation-review.${attempt}` : "validation-review");
+				return;
+			}
+			case "validation-review": {
+				this.#done(step);
+				const built = this.step(String(i.validationKey))?.result ?? {};
+				const attempt = Number(i.attempt ?? 1);
+				if (r.verdict === "pass") {
+					const baseline = (built.baseline as { cv?: unknown } | undefined)?.cv;
+					this.#setEvaluation({
+						mode: "ready",
+						scheme: built.scheme as string,
+						command: built.command as string,
+						metricsPath: built.metricsPath as string,
+						...(typeof baseline === "number" ? { baselineCv: baseline } : {}),
+						...(typeof built.commit === "string" ? { commit: built.commit } : {}),
+						builtBy: String(i.validationKey),
+						verifiedBy: step.key,
+					});
+					this.#log(`competition: the shared evaluation standard is ready and verified (${String(built.scheme)}); every experiment is scored with \`${String(built.command)}\``);
+					this.#afterValidation(step.round);
+					return;
+				}
+				const why = `${r.summary as string}${Array.isArray(r.issues) ? ` (${(r.issues as string[]).join("; ")})` : ""}`;
+				if (attempt < 1 + cfg.maxFixAttempts) {
+					this.#add("validation", step.round, { attempt: attempt + 1, fix: why }, `validation.${attempt + 1}`);
+					return;
+				}
+				this.#setEvaluation({ mode: "unavailable", reason: `verification failed after ${attempt} attempt(s): ${why}`.slice(0, 600), builtBy: String(i.validationKey), verifiedBy: step.key });
+				this.#log(`competition: the evaluation standard did not pass verification after ${attempt} attempt(s) (${why}); the workflow continues WITHOUT a shared validation. Fix it and run /run validation rebuild`, "warning");
+				this.#afterValidation(step.round);
 				return;
 			}
 			case "adopt-research":
@@ -580,8 +687,7 @@ export class Engine {
 			case "research": {
 				this.#done(step);
 				if (i.closing === true) {
-					if (s.round === 0) s.round = 1;
-					this.#add("plan", s.round, { forceResearchDone: i.forced === true, closedByResearcher: true, consensus: false });
+					this.#addPlan(step, { closedByResearcher: true, consensus: false, candidates: r.proposals });
 					return;
 				}
 				const turn = Number(i.turn);
@@ -591,31 +697,62 @@ export class Engine {
 			case "critic": {
 				this.#done(step);
 				const turn = Number(i.turn);
-				if (i.final !== true && turn < this.#debateTurns(step)) this.#add("research", step.round, { ...i, turn: turn + 1 }, `research.t${turn + 1}`);
-				else {
-					if (s.round === 0) s.round = 1;
-					this.#add("plan", s.round, { forceResearchDone: i.forced === true });
+				if (i.final !== true && turn < this.#debateTurns(step)) {
+					this.#add("research", step.round, { ...i, turn: turn + 1 }, `research.t${turn + 1}`);
+					return;
 				}
+				// A debate of the round loop ends with its full set of runnable proposals: when the critic
+				// did not approve every one, the researcher closes it (repairs or replaces), then the planner.
+				const expected = Array.isArray(i.expectedProposalIds) ? (i.expectedProposalIds as unknown[]).map(String) : [];
+				const approved = new Set(
+					(Array.isArray(r.verdicts) ? (r.verdicts as { proposal?: unknown; verdict?: unknown }[]) : [])
+						.filter((v) => v.verdict === "accepted" || v.verdict === "revised")
+						.map((v) => String(v.proposal)),
+				);
+				if (typeof i.proposalsPerRound === "number" && expected.some((id) => !approved.has(id))) {
+					const { expectedProposalIds: _ids, final: _final, ...debate } = i;
+					this.#add("research", step.round, { ...debate, closing: true }, "research.final");
+					return;
+				}
+				this.#addPlan(step, { candidates: expected.filter((id) => approved.has(id)) });
 				return;
 			}
 			case "plan": {
 				this.#done(step);
 				const action = r.action as string;
-				if (action === "run") this.#add("solve", step.round, { proposal: r.proposal, location: r.location, planKey: step.key, attempt: 1 });
+				if (action === "run") this.#startExperiments(step, r);
 				else if (action === "research") {
 					const debates = s.steps.filter((x) => x.round === step.round && x.kind === "research" && x.input.turn === 1).length;
 					if (debates >= 3) this.#stop(`the planner asked for research ${debates} times in round ${step.round} without running anything`);
 					else this.#startDebate(step.round, false);
 				} else if (action === "wait") {
 					const next = this.#add("plan", step.round, { ...i });
-					this.#sleep(next, `planner waits: ${r.reason as string}`, { kind: "time" }, 0, r.until as string);
+					this.#rerunLater(next, {
+						kind: "plan-wait",
+						carry: rewait,
+						reason: `planner waits: ${r.reason as string}`,
+						wantAt: Date.parse(r.until as string),
+						minSec: PLAN_WAIT_MIN_SEC,
+						maxSec: PLAN_WAIT_MAX_SEC,
+						maxCount: PLAN_WAIT_MAX_COUNT,
+						maxTotalMs: PLAN_WAIT_MAX_TOTAL_MS,
+						ask: (waited, count) => `the planner has asked to wait ${count} times in a row (${waited}) without running anything: ${String(r.reason).replace(/\s+/g, " ").slice(0, 300)}. When something can run: /run retry ${next.key}`,
+					});
 				} else this.#stop(`the planner stopped: ${r.reason as string}`);
 				return;
 			}
-			case "solve":
+			case "solve": {
 				this.#done(step);
-				this.#add("train", step.round, { solveKey: step.key, proposal: i.proposal, location: i.location, planKey: i.planKey, attempt: i.attempt, commit: r.commit });
+				const e = exp !== undefined ? this.#experiment(step) : undefined;
+				if (e && r.needsTraining === false) {
+					// CPU-only work the solver already ran: no trainer, no download; the reviewer is next.
+					if (typeof r.cv === "number") e.cv = r.cv;
+					this.#next("review", step, { ...this.#carry(step), solveKey: step.key, commit: r.commit, noTraining: true, cv: r.cv, cvUnavailableReason: r.cvUnavailableReason, localPath: r.localPath });
+					return;
+				}
+				this.#next("train", step, { ...this.#carry(step), solveKey: step.key, commit: r.commit });
 				return;
+			}
 			case "train": {
 				const status = r.status as string;
 				if (status === "launched") {
@@ -629,8 +766,12 @@ export class Engine {
 					this.#waitUser(step, `${r.message as string} — then /run done ${step.key}`);
 					return;
 				}
+				if (status === "blocked") {
+					this.#resourcesBusy(step, r, rewait);
+					return;
+				}
 				this.#done(step);
-				this.#add("collect", step.round, { ...this.#carry(step), trainKey: step.key, trainingFailed: status === "failed" });
+				this.#next("collect", step, { ...this.#carry(step), trainKey: step.key, trainingFailed: status === "failed" });
 				return;
 			}
 			case "collect": {
@@ -641,16 +782,17 @@ export class Engine {
 						this.#log(`competition: ${step.key}: verified local outputs accepted; training failed, collection succeeded`);
 					} else {
 						const cleaned = (r.cleanup as { done?: boolean } | undefined)?.done === true;
-						this.#waitUser(step, `collection not verified (${r.summary as string}); ${cleaned ? "the agent reports remote resources already cleaned up; do not relaunch training or assume they can be downloaded again" : "do not clean up remote resources until the download is verified"}. Verify the existing outputs in .pi/competition/runs/r${step.round}/, or recover missing files, then /run done ${step.key}. This reruns collection only: report status ok when outputs are verified, even if training failed`);
+						this.#waitUser(step, `collection not verified (${r.summary as string}); ${cleaned ? "the agent reports remote resources already cleaned up; do not relaunch training or assume they can be downloaded again" : "do not clean up remote resources until the download is verified"}. Verify the existing outputs in .pi/competition/runs/r${step.round}/${exp !== undefined ? `e${exp}/` : ""}, or recover missing files, then /run done ${step.key}. This reruns collection only: report status ok when outputs are verified, even if training failed`);
 						return;
 					}
 				}
 				this.#done(step);
 				this.#recordUsage(step, r);
+				if (exp !== undefined && typeof r.cv === "number") this.#experiment(step).cv = r.cv;
 				const cleanup = r.cleanup as { done: boolean; remaining: string[] };
 				const next = i.trainingFailed ? "fix" : "review";
-				const carry = { ...this.#carry(step), collectKey: step.key, cv: r.cv, next, reason: i.trainingFailed ? `training failed: ${r.summary as string}` : undefined };
-				if (!cleanup.done) this.#add("cleanup", step.round, { ...carry, remaining: cleanup.remaining });
+				const carry = { ...this.#carry(step), collectKey: step.key, cv: r.cv, cvUnavailableReason: r.cvUnavailableReason, next, reason: i.trainingFailed ? `training failed: ${r.summary as string}` : undefined };
+				if (!cleanup.done) this.#next("cleanup", step, { ...carry, remaining: cleanup.remaining });
 				else this.#proceed(step, carry);
 				return;
 			}
@@ -662,13 +804,38 @@ export class Engine {
 				this.#done(step);
 				this.#proceed(step, i);
 				return;
-			case "review":
+			case "review": {
 				this.#done(step);
+				const issues = Array.isArray(r.issues) && r.issues.length > 0 ? ` (${(r.issues as string[]).join("; ")})` : "";
+				const e = exp !== undefined ? this.#experiment(step) : undefined;
+				if (e && typeof r.cv === "number") e.cv = r.cv;
 				if (r.verdict === "pass") {
-					const key = `${s.competition.slug ?? s.competition.name.replace(/[^\w-]+/g, "-")}-r${step.round}-a${String(i.attempt)}`;
-					this.#add("submit", step.round, { ...this.#carry(step), reviewKey: step.key, key, cv: i.cv });
-				} else this.#fixOrAbandon(step, `review failed: ${r.summary as string}${Array.isArray(r.issues) ? ` (${(r.issues as string[]).join("; ")})` : ""}`);
+					// Valid: submitted, even when its CV is weak. The reviewer's doubt travels as a note.
+					const note = typeof r.recommendation === "string" ? `recommendation ${r.recommendation}; CV reliability ${String(r.cvReliability)}${typeof r.cvDelta === "number" ? `; CV change vs best ${r.cvDelta}` : ""}: ${String(r.summary).replace(/\s+/g, " ").slice(0, 300)}` : undefined;
+					if (e && note) e.note = note;
+					this.#next("submit", step, {
+						...this.#carry(step),
+						reviewKey: step.key,
+						key: submissionKey(s.competition, step.round, exp, i.attempt),
+						cv: typeof r.cv === "number" ? r.cv : i.cv,
+						...(note ? { reviewNote: note } : {}),
+					});
+					return;
+				}
+				if (r.verdict === "invalid") {
+					this.#closeExperiment(step, `invalid, closed without a submission: ${r.summary as string}${issues}`);
+					return;
+				}
+				if (r.verdict === "fail" && r.fixable === false) {
+					// Nothing to fix (an honest negative result): no pointless solve → train → review cycles.
+					const why = `nothing to fix: ${r.summary as string}${issues}`;
+					if (e) this.#closeExperiment(step, why);
+					else this.#finishRound(step, undefined, `round ${step.round} closed, ${why}`);
+					return;
+				}
+				this.#fixOrClose(step, `review ${r.verdict === "fix" ? "asked for a fix" : "failed"}: ${r.summary as string}${issues}`);
 				return;
+			}
 			case "submit": {
 				for (const p of (r.protected as string[] | undefined) ?? []) if (!s.protected.includes(p)) s.protected.push(p);
 				const status = r.status as string;
@@ -676,51 +843,809 @@ export class Engine {
 					this.#waitUser(step, `submission access blocked: ${r.message as string} — then /run done ${step.key}; the submitter will check submission history and continue`);
 					return;
 				}
+				if (exp !== undefined && status === "limit_reached") {
+					// The same step waits for the reset (same key) while the round goes on with the next experiment.
+					this.#experiment(step).status = "deferred";
+					const sleeping = this.#limitReached(step, r, rewait);
+					if (sleeping) this.#log(`competition: ${step.key}: daily submission limit reached; it is submitted after ${clock(step.wait!.nextCheckAt)} (same key), the round continues meanwhile`);
+					this.#advanceRound(step.round);
+					this.#deferredReport(step, r, sleeping);
+					return;
+				}
 				this.#done(step);
-				if (status === "scored") this.#finishRound(step, { lb: r.lb as number, rank: r.rank as number | undefined, top1: r.top1 as number | undefined, cv: i.cv as number | undefined });
-				else if (status === "submitted") {
-					const report = this.#add("report", step.round, { ...this.#carry(step), submitKey: step.key, key: i.key, cv: i.cv });
-					this.#sleep(report, "waiting for the score", (r.check as CheckSpec | undefined) ?? { kind: "agent" }, (r.checkEverySec as number | undefined) ?? REPORT_CHECK_SEC);
+				const score = { lb: r.lb as number, rank: r.rank as number | undefined, top1: r.top1 as number | undefined, cv: i.cv as number | undefined };
+				const before = s.best ? { ...s.best } : undefined;
+				if (status === "submitted") {
+					const report = this.#next("report", step, { ...this.#carry(step), submitKey: step.key, key: i.key, cv: i.cv });
+					this.#watchScore(report, r.check as CheckSpec | undefined);
+					if (exp !== undefined) {
+						// Waiting for a score needs no agent and no GPU: the next experiment starts meanwhile.
+						this.#experiment(step).status = "scoring";
+						this.#advanceRound(step.round);
+					}
+					this.#submittedReport(step, report, r);
+				} else if (exp !== undefined) {
+					if (status === "scored") {
+						this.#experimentScored(step, score);
+						this.#scoreReport(step, score, before);
+					} else this.#endExperiment(step, "skipped", typeof r.reason === "string" ? `submission skipped: ${r.reason}` : `the submitter skipped the submission: ${r.summary as string}`);
+				} else if (status === "scored") {
+					this.#finishRound(step, score);
+					this.#scoreReport(step, score, before);
 				} else if (status === "limit_reached") {
 					const again = this.#add("submit", step.round, { ...i });
-					this.#sleep(again, "daily submission limit reached", { kind: "time" }, 0, r.resetAt as string);
+					this.#deferredReport(again, r, this.#limitReached(again, r, rewait));
 				} else this.#finishRound(step, undefined, "the submitter skipped the submission");
 				return;
 			}
 			case "report": {
 				if (r.status === "pending") {
-					this.#sleep(step, "score not available yet", step.wait?.check ?? { kind: "agent" }, REPORT_CHECK_SEC);
+					this.#scorePending(step, r, rewait);
 					return;
 				}
 				this.#done(step);
-				if (r.status === "scored") this.#finishRound(step, { lb: r.lb as number, rank: r.rank as number | undefined, top1: r.top1 as number | undefined, cv: (r.cv as number | undefined) ?? (i.cv as number | undefined) });
+				const score = { lb: r.lb as number, rank: r.rank as number | undefined, top1: r.top1 as number | undefined, cv: (r.cv as number | undefined) ?? (i.cv as number | undefined) };
+				const before = s.best ? { ...s.best } : undefined;
+				if (exp !== undefined) {
+					if (r.status === "scored") this.#experimentScored(step, score);
+					else this.#endExperiment(step, "closed", `the submission failed: ${r.summary as string}`);
+				} else if (r.status === "scored") this.#finishRound(step, score);
 				else this.#finishRound(step, undefined, `the submission failed: ${r.summary as string}`);
+				if (r.status === "scored") this.#scoreReport(step, score, before);
+				else this.#report(() => reportFormat.scoreFailed(step, s.competition.name, { summary: String(r.summary), next: this.#whatNext(step.round) }), { kind: "score", step: step.key, round: step.round, status: "failed" });
 				return;
 			}
 			case "discussions": {
 				this.#done(step);
-				s.discussionsNextAt = this.#iso(cfg.discussionCheckHours * 3_600_000);
+				if (typeof r.deadline === "string" && r.deadline !== s.competition.deadline) {
+					this.#log(`competition: ${step.key}: the scout reports a changed final deadline: ${s.competition.deadline ?? "unknown"} → ${r.deadline}`, "warning");
+					this.store.journal("deadline-changed", { step: step.key, from: s.competition.deadline, to: r.deadline });
+					s.competition.deadline = r.deadline;
+					this.#deadlineNotice();
+				}
 				for (const id of (r.handledRequests as string[] | undefined) ?? []) this.#archiveRequest(id);
-				if (r.important === true) this.#log(`competition: the scout flagged IMPORTANT discussion news (${step.key}); the planner reads it next round`, "warning");
+				if (r.important === true) this.#log(`competition: the scout flagged IMPORTANT discussion news (${step.key}); the researcher and the planner read it this round`, "warning");
+				const left = this.pendingRequests().length;
+				if (left > 0) this.#log(`competition: ${left} request(s) to the scout were not handled; they wait for the next round's discussions check (no extra check is run for them)`);
+				// Only the check that opens a round continues it. (Steps of the old timed schedule never do.)
+				if (i.roundStart === true) this.#afterDiscussions(step.round);
 				return;
 			}
 		}
 	}
 
+	// ---- the round loop ----------------------------------------------------------------------------------
+	//
+	//   round N   discussions (once) → [evaluation standard, when not built yet] → debate → plan
+	//             → experiments e1..eK, one after another: solve → train → collect → [cleanup] → review
+	//               → submit → score → summary → round N+1
+	//
+	// Experiment steps carry `exp` (and the round's evaluation mode) in their input and are named
+	// rN.eK.<kind>[.attempt]. Steps without `exp` were created before this loop (rN.<kind>): they keep
+	// the old one-experiment-per-round semantics to the end of their round (see #finishRound).
+
+	#roundInfo(round: number): RoundInfo {
+		const s = this.state!;
+		s.rounds ??= [];
+		let info = s.rounds.find((x) => x.round === round);
+		if (!info) {
+			info = { round, startedAt: this.#iso(), evalMode: "unknown", experiments: [] };
+			s.rounds.push(info);
+		}
+		return info;
+	}
+
+	/** The record of the experiment a step belongs to. */
+	#experiment(step: Step): ExperimentInfo {
+		const info = this.#roundInfo(step.round);
+		const exp = expOf(step)!;
+		let e = info.experiments.find((x) => x.exp === exp);
+		if (!e) {
+			// Never expected; keeps a hand-edited state usable instead of crashing the workflow.
+			e = { exp, proposal: String(step.input.proposal ?? "?"), location: String(step.input.location ?? "?"), status: "running" };
+			info.experiments.push(e);
+		}
+		return e;
+	}
+
+	/** Start round `round`: the scout reads the discussions once, then the debate. */
+	#startRound(round: number, options: { forced?: boolean; skipDiscussions?: boolean } = {}) {
+		const s = this.state!;
+		s.round = round;
+		const info = this.#roundInfo(round);
+		if (options.forced) info.forced = true;
+		const skipDiscussions = options.skipDiscussions === true || info.skipDiscussions === true;
+		if (this.deadlineHold()) {
+			// The deadline is close and the user has not said how to go on: no new round. It starts
+			// (with these options) when the user answers: see #releaseHold.
+			info.held = true;
+			if (skipDiscussions) info.skipDiscussions = true;
+			this.#deadlineNotice();
+			this.#log(`competition: round ${round} is NOT started: ${this.holdText()}`, "warning");
+			return;
+		}
+		delete info.held;
+		delete info.skipDiscussions;
+		if (skipDiscussions) {
+			this.#afterDiscussions(round);
+			return;
+		}
+		this.#add("discussions", round, { roundStart: true }, "discussions");
+	}
+
+	/** After the round's discussions check: build the evaluation standard if there is none yet, then debate. */
+	#afterDiscussions(round: number) {
+		const e = this.state!.evaluation;
+		if (!e || e.mode === "unknown" || e.rebuild === true) {
+			this.#add("validation", round, { attempt: 1 });
+			return;
+		}
+		this.#startDebate(round, this.#roundInfo(round).forced === true);
+	}
+
+	/** The evaluation standard is settled (ready or unavailable): go on with what waited for it. */
+	#afterValidation(round: number) {
+		const s = this.state!;
+		if (round > 0) {
+			this.#startDebate(round, this.#roundInfo(round).forced === true);
+			return;
+		}
+		if (s.steps.some((x) => x.kind === "adopt-scout")) this.#add("adopt-research", 0, { ...this.#debateSettings(), turn: 1, debate: "" });
+		else this.#startRound(1, { skipDiscussions: true }); // the scout has just read the forum
+	}
+
+	#setEvaluation(evaluation: EvaluationState) {
+		const s = this.state!;
+		s.evaluation = { ...evaluation, at: this.#iso() };
+		writeFileAtomic(this.store.path("evaluation.json"), `${JSON.stringify(s.evaluation, null, 2)}\n`);
+		this.store.journal("evaluation", { ...s.evaluation });
+	}
+
+	/** The debate is over: the planner orders the round's experiments. */
+	#addPlan(from: Step, extra: Record<string, unknown>) {
+		const s = this.state!;
+		const round = Math.max(from.round, 1); // the first debate of an adopted or older run is in round 0
+		if (s.round < round) s.round = round;
+		this.#roundInfo(round);
+		this.#add("plan", round, { forceResearchDone: from.input.forced === true, proposalsPerRound: this.config.proposalsPerRound, ...extra });
+	}
+
+	/** The planner chose to run: record the round's experiments and start the first. */
+	#startExperiments(plan: Step, r: Record<string, unknown>) {
+		const cfg = this.config;
+		const info = this.#roundInfo(plan.round);
+		let list = experimentsOf(r) ?? [];
+		if (list.length > cfg.proposalsPerRound) {
+			this.#log(`competition: ${plan.key}: the planner listed ${list.length} experiments; only the first ${cfg.proposalsPerRound} (proposalsPerRound) run this round`, "warning");
+			list = list.slice(0, cfg.proposalsPerRound);
+		} else if (list.length < cfg.proposalsPerRound) {
+			this.#log(`competition: ${plan.key}: the planner ordered ${list.length} experiment(s) instead of ${cfg.proposalsPerRound} (proposalsPerRound): ${String(r.reason ?? "no reason given")}`, "warning");
+		}
+		info.planKey = plan.key;
+		info.evalMode = this.state!.evaluation?.mode ?? "unknown";
+		const base = info.experiments.length;
+		list.forEach((x, n) => info.experiments.push({ exp: base + n + 1, proposal: x.proposal, location: x.location, status: "queued" }));
+		this.#log(`competition: round ${plan.round}: ${list.length} experiment(s), one after another: ${list.map((x, n) => `e${base + n + 1} ${x.proposal} (${x.location})`).join(", ")}`);
+		this.#advanceRound(plan.round);
+	}
+
+	/**
+	 * Move the round on: nothing while an experiment is being worked on; else start the next queued
+	 * one; else, when every experiment is terminal (scored, closed or skipped), close the round.
+	 * Experiments whose submission waits for the daily limit, or whose score is awaited, keep the
+	 * round open without holding the others back.
+	 */
+	#advanceRound(round: number) {
+		if (this.state!.draining) return; // the workflow is ending: nothing new is started
+		const info = this.#roundInfo(round);
+		if (info.closedAt || info.experiments.length === 0) return;
+		if (info.experiments.some((e) => e.status === "running")) return;
+		const next = info.experiments.find((e) => e.status === "queued");
+		if (next) {
+			if (this.deadlineHold()) {
+				// The deadline is close and the user has not said how to go on: the experiment stays
+				// queued (see #releaseHold). What is in progress goes on.
+				this.#deadlineNotice();
+				this.#log(`competition: round ${round} e${next.exp} (${next.proposal}) is NOT started: ${this.holdText()}`, "warning");
+				return;
+			}
+			next.status = "running";
+			next.attempts = 1;
+			this.#add("solve", round, { proposal: next.proposal, location: next.location, planKey: info.planKey, attempt: 1, exp: next.exp, evalMode: info.evalMode }, `e${next.exp}.solve`);
+			return;
+		}
+		if (info.experiments.every((e) => TERMINAL.has(e.status))) this.#closeRound(info);
+	}
+
+	/** An experiment got its leaderboard score. */
+	#experimentScored(step: Step, score: { lb: number; rank?: number; top1?: number; cv?: number }) {
+		const info = this.#roundInfo(step.round);
+		const e = this.#experiment(step);
+		const better = this.#recordScore(step, score);
+		if (better) info.improved = true;
+		Object.assign(e, { status: "scored", lb: score.lb, ...(score.cv !== undefined ? { cv: score.cv } : {}), ...(score.rank !== undefined ? { rank: score.rank } : {}), ...(score.top1 !== undefined ? { top1: score.top1 } : {}) });
+		this.#log(`competition: round ${step.round} e${e.exp} (${e.proposal}): LB ${score.lb}${score.rank !== undefined ? `, rank ${score.rank}` : ""}${score.top1 !== undefined ? `, rank-1 ${score.top1}` : ""}${better ? " (new best)" : ""}`);
+		if (score.rank === 1 && this.config.stopAtRank1) {
+			// Nothing new is started; an experiment already in progress still finishes (and cleans up).
+			info.rank1 = true;
+			for (const q of info.experiments) if (q.status === "queued") Object.assign(q, { status: "skipped", reason: "rank 1 reached" });
+		}
+		this.#advanceRound(step.round);
+	}
+
+	/** An experiment ends without a score: closed (no submission, or it failed) or skipped (upload declined). */
+	#endExperiment(step: Step, status: "closed" | "skipped", reason: string) {
+		const e = this.#experiment(step);
+		e.status = status;
+		e.reason = reason.replace(/\s+/g, " ").slice(0, 400);
+		this.#log(`competition: round ${step.round} e${e.exp} (${e.proposal}) ${status}: ${e.reason}`, "warning");
+		this.#advanceRound(step.round);
+	}
+
+	#closeExperiment(step: Step, reason: string) {
+		if (expOf(step) !== undefined) this.#endExperiment(step, "closed", reason);
+		else this.#finishRound(step, undefined, `round ${step.round} abandoned: ${reason}`);
+	}
+
+	/** Every experiment of the round is terminal: count the round, then start the next one. */
+	#closeRound(info: RoundInfo) {
+		const s = this.state!;
+		const cfg = this.config;
+		info.closedAt = this.#iso();
+		const scored = info.experiments.filter((e) => e.status === "scored");
+		const better = (a: number, b: number) => (s.competition.metricDirection === "min" ? a < b : a > b);
+		const best = scored.reduce<ExperimentInfo | undefined>((acc, e) => (!acc || better(e.lb!, acc.lb!) ? e : acc), undefined);
+		this.#log(
+			`competition: round ${info.round} finished: ${scored.length} of ${info.experiments.length} experiment(s) scored${best ? `, best LB ${best.lb} (e${best.exp} ${best.proposal})` : ""}${info.improved ? " — new best" : " — no improvement"}`,
+			info.improved ? "info" : "warning",
+		);
+		this.store.journal("round-closed", { round: info.round, improved: info.improved === true, experiments: info.experiments });
+		if (info.rank1 && cfg.stopAtRank1) {
+			this.#stop("rank 1 reached", "done");
+			return;
+		}
+		// The round counts once: improved when any of its scores beat the best before it.
+		if (info.improved) {
+			s.noImprovement = 0;
+			s.researchedInStreak = false;
+		} else s.noImprovement++;
+		this.#nextRound(info.round + 1);
+	}
+
+	/** N rounds without improvement → clearly new research is asked for; N more after it → stop and ask the user. */
+	#nextRound(round: number) {
+		const s = this.state!;
+		const cfg = this.config;
+		s.round = round;
+		if (s.researchedInStreak && s.noImprovement >= 2 * cfg.noImprovementRounds) {
+			this.#stop(`no improvement for ${s.noImprovement} rounds, even after new research`);
+			return;
+		}
+		let forced = false;
+		if (!s.researchedInStreak && s.noImprovement >= cfg.noImprovementRounds) {
+			s.researchedInStreak = true;
+			forced = true;
+		}
+		this.#startRound(round, { forced });
+	}
+
+	/** Record a leaderboard score (progress.json, docs/Progress.md, best so far). Returns whether it is a new best. */
+	#recordScore(step: Step, score: { lb: number; rank?: number; top1?: number; cv?: number }): boolean {
+		const s = this.state!;
+		const exp = expOf(step);
+		const entry: ProgressEntry = { at: this.#iso(), round: step.round, lb: score.lb, key: String(step.input.key ?? step.key) };
+		if (exp !== undefined) entry.exp = exp;
+		if (typeof step.input.proposal === "string") entry.proposal = step.input.proposal;
+		if (score.cv !== undefined) entry.cv = score.cv;
+		if (score.rank !== undefined) entry.rank = score.rank;
+		if (score.top1 !== undefined) entry.top1 = score.top1;
+		const all = appendProgress(this.store.path("progress.json"), entry);
+		writeProgressDocs(this.store.projectDir, s.competition, all, this.#now());
+		const better = !s.best || (s.competition.metricDirection === "min" ? score.lb < s.best.lb : score.lb > s.best.lb);
+		if (better) s.best = { lb: score.lb, round: step.round };
+		return better;
+	}
+
+	/**
+	 * A step's agent answered "run me again later" without making progress (resources busy, the daily
+	 * limit, a score not there yet, the planner waiting). Sleep, but never less than `minSec` whatever
+	 * time the agent named (it may be in the past), and not for ever: at the `maxCount`-th such answer
+	 * in a row, or `maxTotalMs` after the first, the user is asked instead. `carry` is the count so far
+	 * (the step's own, or that of the step this one replaces). Returns false when the user was asked.
+	 */
+	#rerunLater(
+		step: Step,
+		o: {
+			kind: NonNullable<Step["rewait"]>["kind"];
+			carry: Step["rewait"];
+			reason: string;
+			/** When the agent asked to be run again (epoch ms; NaN or the past = as soon as allowed). */
+			wantAt?: number;
+			minSec: number;
+			maxSec?: number;
+			maxCount?: number;
+			maxTotalMs?: number;
+			/** Look one last time exactly when the total limit is reached (instead of sleeping past it). */
+			lastLookAtLimit?: boolean;
+			/** The check to sleep on (default: a plain timer) and its interval once the first wait is over. */
+			check?: CheckSpec;
+			everySec?: number;
+			ask: (waited: string, count: number) => string;
+		},
+	): boolean {
+		const now = this.#now().getTime();
+		const before = o.carry?.kind === o.kind ? o.carry : undefined;
+		const state = { kind: o.kind, since: before?.since ?? this.#iso(), count: (before?.count ?? 0) + 1 };
+		step.rewait = state;
+		const waited = now - Date.parse(state.since);
+		if ((o.maxCount !== undefined && state.count >= o.maxCount) || (o.maxTotalMs !== undefined && waited >= o.maxTotalMs)) {
+			this.#waitUser(step, o.ask(elapsed(waited), state.count));
+			this.store.journal("rerun-limit", { step: step.key, kind: o.kind, count: state.count, since: state.since });
+			return false;
+		}
+		const asked = o.wantAt !== undefined && Number.isFinite(o.wantAt) ? (o.wantAt - now) / 1000 : 0;
+		let waitSec = Math.max(asked, o.minSec);
+		if (o.maxSec !== undefined) waitSec = Math.min(waitSec, o.maxSec);
+		if (o.lastLookAtLimit && o.maxTotalMs !== undefined) waitSec = Math.min(waitSec, Math.max((o.maxTotalMs - waited) / 1000, o.minSec));
+		waitSec = Math.ceil(waitSec);
+		this.#sleep(step, o.reason, o.check ?? { kind: "time" }, o.everySec ?? waitSec, this.#iso(waitSec * 1000));
+		return true;
+	}
+
+	/**
+	 * The trainer found the resources busy and launched nothing: wait on a plain timer and run it
+	 * again. Not a failed attempt, no fix attempt, no quota gate (nothing happened). After
+	 * maxResourceWaitHours in total the user is asked.
+	 */
+	#resourcesBusy(step: Step, r: Record<string, unknown>, rewait: Step["rewait"]) {
+		const now = this.#now().getTime();
+		const hours = this.config.maxResourceWaitHours;
+		const message = String(r.message).replace(/\s+/g, " ").slice(0, 300);
+		const sleeping = this.#rerunLater(step, {
+			kind: "blocked",
+			carry: rewait,
+			reason: `resources busy: ${message}`,
+			wantAt: typeof r.retryAt === "string" ? Date.parse(r.retryAt) : now + (typeof r.retryAfterSec === "number" ? r.retryAfterSec : BLOCKED_DEFAULT_SEC) * 1000,
+			minSec: BLOCKED_MIN_SEC,
+			maxSec: BLOCKED_MAX_SEC,
+			maxTotalMs: hours * 3_600_000,
+			lastLookAtLimit: true,
+			ask: (waited) => `the training resources have been busy for ${waited} (maxResourceWaitHours ${hours}): ${message}. Nothing was launched. When they are free: /run retry ${step.key}`,
+		});
+		if (!sleeping) return;
+		this.#log(`competition: ${step.key}: training resources are busy (${message}); nothing was launched, ${step.agent} looks again at ${clock(step.wait!.nextCheckAt)} (not counted as a failure)`, "warning");
+		this.store.journal("resources-busy", { step: step.key, message, waitSec: Math.round((Date.parse(step.wait!.nextCheckAt) - now) / 1000), since: step.rewait!.since });
+	}
+
+	/**
+	 * The submitter found the daily limit used up and uploaded nothing: `step` sleeps until the reset
+	 * it named, at least LIMIT_MIN_SEC (a reset time in the past, or a bare date, must not make the
+	 * submitter run in a loop and starve the next experiment). The LIMIT_MAX_COUNT-th such answer in a
+	 * row asks the user. Returns false when the user was asked.
+	 */
+	#limitReached(step: Step, r: Record<string, unknown>, rewait: Step["rewait"]): boolean {
+		return this.#rerunLater(step, {
+			kind: "limit",
+			carry: rewait,
+			reason: "daily submission limit reached",
+			wantAt: Date.parse(r.resetAt as string),
+			minSec: LIMIT_MIN_SEC,
+			maxSec: LIMIT_MAX_SEC,
+			maxCount: LIMIT_MAX_COUNT,
+			maxTotalMs: LIMIT_MAX_TOTAL_MS,
+			ask: (waited, count) =>
+				`the submitter reported "daily submission limit reached" ${count} times in a row (${waited}): ${String(r.summary).replace(/\s+/g, " ").slice(0, 200)}. Nothing was uploaded. Check the platform's limit and reset time; then /run retry ${step.key} (same idempotency key), or decline the upload with /run skip ${step.key} <reason>`,
+		});
+	}
+
+	/** Seconds between two looks for a score (workflow.json: scoreCheckMinutes). */
+	#scoreEverySec(): number {
+		return Math.round(this.config.scoreCheckMinutes * 60);
+	}
+
+	/** How a report step looks for its score: the code check it has (or the submitter gave), else the submitter itself. */
+	#scoreCheck(step: Step): CheckSpec {
+		const submitted = typeof step.input.submitKey === "string" ? this.step(step.input.submitKey)?.result : undefined;
+		const check = (step.input.scoreCheck ?? submitted?.check) as CheckSpec | undefined;
+		return check && check.kind !== "time" ? check : { kind: "agent" };
+	}
+
+	/**
+	 * A submission was made and its score is awaited: `report` sleeps and is looked at every
+	 * scoreCheckMinutes, by the code check the submitter gave (no model) or, when there is none, by
+	 * waking the submitter. After scoreCheckMaxHours without a score the user is asked.
+	 */
+	#watchScore(report: Step, given: CheckSpec | undefined) {
+		report.rewait = { kind: "score", since: this.#iso(), count: 0 };
+		this.#sleep(report, "waiting for the score", given && given.kind !== "time" ? given : { kind: "agent" }, this.#scoreEverySec());
+	}
+
+	/**
+	 * The submitter says the score is not there yet. Back to the step's own score check (the one it
+	 * was created with, or the one /run recheck gave it), which looks again after scoreCheckMinutes;
+	 * scoreCheckMaxHours after the submission the user is asked.
+	 */
+	#scorePending(step: Step, r: Record<string, unknown>, rewait: Step["rewait"]) {
+		const check = this.#scoreCheck(step);
+		const code = check.kind !== "agent";
+		const everySec = this.#scoreEverySec();
+		const hours = this.config.scoreCheckMaxHours;
+		const detail = String(r.summary).replace(/\s+/g, " ").slice(0, 200);
+		const sleeping = this.#rerunLater(step, {
+			kind: "score",
+			carry: rewait,
+			reason: "waiting for the score",
+			minSec: everySec,
+			maxSec: everySec,
+			maxTotalMs: hours * 3_600_000,
+			check,
+			everySec,
+			ask: (waited, n) =>
+				`no score after ${waited} (scoreCheckMaxHours ${hours}; the submitter looked ${n} time(s)): ${detail}. Look at the submission on the platform.${code ? ` To keep watching it: /run recheck ${step.key}.` : ""} To ask the submitter again: /run retry ${step.key}`,
+		});
+		if (sleeping) return;
+		// Handed to the user: /run recheck goes back to the same check.
+		if (code) step.parkedWait = { reason: "waiting for the score", check, checkEverySec: everySec, nextCheckAt: this.#iso(), checkErrors: 0 };
+		this.#noScoreReport(step, detail, code);
+	}
+
+	/**
+	 * A code check looked and the score is still not there. Returns true when scoreCheckMaxHours
+	 * are over and the step was handed to the user; else the check goes on at the configured interval.
+	 */
+	#scoreTimeUp(step: Step, outcome: CheckOutcome): boolean {
+		const wait = step.wait!;
+		const hours = this.config.scoreCheckMaxHours;
+		// A step that slept before this version has no start time: its time counts from now.
+		if (step.rewait?.kind !== "score") step.rewait = { kind: "score", since: this.#iso(), count: 0 };
+		const waited = this.#now().getTime() - Date.parse(step.rewait.since);
+		wait.checkEverySec = this.#scoreEverySec();
+		if (waited < hours * 3_600_000) return false;
+		const detail = `the check says "${outcome.state}"${outcome.detail ? ` (${outcome.detail.replace(/\s+/g, " ").slice(0, 150)})` : ""}`;
+		const parked = { ...wait };
+		this.#waitUser(step, `no score after ${elapsed(waited)} (scoreCheckMaxHours ${hours}): ${detail}. Look at the submission on the platform. To keep watching it: /run recheck ${step.key}. To ask the submitter: /run retry ${step.key}`);
+		step.parkedWait = parked;
+		this.store.journal("rerun-limit", { step: step.key, kind: "score", count: step.rewait.count, since: step.rewait.since });
+		this.#noScoreReport(step, detail, true);
+		return true;
+	}
+
+	// ---- reports about submissions and scores (main chat, no model) ------------------------------------
+
+	/** What the workflow does next, for a report: one line starting with "next:". */
+	#whatNext(round: number): string {
+		const s = this.state!;
+		if (s.status !== "active") return `next: the workflow ${s.status === "done" ? "is finished" : "has stopped"} (${s.stopReason ?? s.status})`;
+		if (s.draining) return `next: nothing new is started (${s.draining.reason})`;
+		const hold = this.deadlineHold() ? `the workflow waits for ${DEADLINE_COMMANDS}` : undefined;
+		const info = s.rounds?.find((x) => x.round === round);
+		if (info && !info.closedAt && info.experiments.length > 0) {
+			const running = info.experiments.find((e) => e.status === "running");
+			const queued = info.experiments.filter((e) => e.status === "queued");
+			const open = info.experiments.filter((e) => e.status === "deferred" || e.status === "scoring");
+			if (running) return `next: round ${round} goes on with e${running.exp} (${running.proposal}), in progress${queued.length > 0 ? `; ${queued.length} more queued${hold ? ` (not started: ${hold})` : ""}` : ""}`;
+			if (queued.length > 0) return `next: e${queued[0]!.exp} (${queued[0]!.proposal}) is queued${hold ? ` but NOT started: ${hold}` : ""}`;
+			if (open.length > 0) return `next: round ${round} closes when ${open.map((e) => `e${e.exp} (${e.status === "deferred" ? "submission deferred" : "score awaited"})`).join(", ")} ${open.length === 1 ? "is" : "are"} settled`;
+		}
+		if (s.rounds?.find((x) => x.round === s.round)?.held) return `next: round ${s.round} is NOT started: ${hold ?? "held"}`;
+		if (s.round > round) return `next: round ${round} is finished; round ${s.round} starts with the discussions check`;
+		return `next: round ${s.round} goes on`;
+	}
+
+	#submittedReport(submit: Step, report: Step, r: Record<string, unknown>) {
+		const w = report.wait;
+		if (!w) return;
+		this.#report(
+			() =>
+				reportFormat.submitted(submit, this.state!.competition.name, {
+					summary: typeof r.summary === "string" ? r.summary : undefined,
+					file: typeof r.file === "string" ? r.file : undefined,
+					check: w.check,
+					everySec: w.checkEverySec,
+					firstAt: w.nextCheckAt,
+					maxHours: this.config.scoreCheckMaxHours,
+					next: this.#whatNext(submit.round),
+					now: this.#now().getTime(),
+				}),
+			{ kind: "submission", step: submit.key, round: submit.round, status: "submitted", nextCheckAt: w.nextCheckAt },
+		);
+	}
+
+	#deferredReport(submit: Step, r: Record<string, unknown>, sleeping: boolean) {
+		this.#report(
+			() =>
+				reportFormat.deferred(submit, this.state!.competition.name, {
+					summary: typeof r.summary === "string" ? r.summary : undefined,
+					count: submit.rewait?.count ?? 1,
+					wakeAt: sleeping ? submit.wait?.nextCheckAt : undefined,
+					asked: !sleeping,
+					next: this.#whatNext(submit.round),
+					now: this.#now().getTime(),
+				}),
+			{ kind: "submission", step: submit.key, round: submit.round, status: "deferred", ...(sleeping && submit.wait ? { nextCheckAt: submit.wait.nextCheckAt } : {}) },
+		);
+	}
+
+	/** `before` is the best score before this one was recorded. */
+	#scoreReport(step: Step, score: { lb: number; rank?: number; top1?: number; cv?: number }, before: RunState["best"]) {
+		const s = this.state!;
+		const better = !before || (s.competition.metricDirection === "min" ? score.lb < before.lb : score.lb > before.lb);
+		// The reviewer's CV change against the best earlier CV, when it judged this experiment by its CV.
+		const submit = step.kind === "submit" ? step : typeof step.input.submitKey === "string" ? this.step(step.input.submitKey) : undefined;
+		const review = typeof submit?.input.reviewKey === "string" ? this.step(submit.input.reviewKey)?.result : undefined;
+		this.#report(
+			() =>
+				reportFormat.score(step, s.competition.name, {
+					...score,
+					...(typeof review?.cvDelta === "number" ? { cvDelta: review.cvDelta } : {}),
+					...(before ? { previousBest: before } : {}),
+					better,
+					next: this.#whatNext(step.round),
+				}),
+			{ kind: "score", step: step.key, round: step.round, status: "scored" },
+		);
+	}
+
+	#noScoreReport(step: Step, detail: string, code: boolean) {
+		const since = step.rewait?.kind === "score" ? Date.parse(step.rewait.since) : this.#now().getTime();
+		this.#report(() => reportFormat.noScore(step, this.state!.competition.name, { waited: elapsed(this.#now().getTime() - since), maxHours: this.config.scoreCheckMaxHours, detail, code }), {
+			kind: "score",
+			step: step.key,
+			round: step.round,
+			status: "no-score",
+		});
+	}
+
+	// ---- the deadline notice -----------------------------------------------------------------------------
+	//
+	// deadlineNoticeDays before the final deadline the user is told (one report in the chat) and
+	// decides how the workflow goes on: /run deadline continue | final | stop. Until "continue" or
+	// "final", what is in progress finishes (the experiment being worked on, launched trainings, score
+	// checks, deferred submissions) and NO new experiment and NO new round starts. The hold is derived
+	// from the clock and the recorded decision at the two places that start one (#startRound,
+	// #advanceRound), so no command, timer or migration can get round it.
+
+	/** When the notice is due (epoch ms); undefined when off or no deadline is known. */
+	#noticeAt(): number | undefined {
+		const d = this.state?.competition.deadline;
+		const days = this.config.deadlineNoticeDays;
+		const at = d ? Date.parse(d) : Number.NaN;
+		return Number.isFinite(at) && days > 0 ? at - days * DAY_MS : undefined;
+	}
+
+	/** True while the deadline is close and the user has not answered "continue" or "final": nothing new starts. */
+	deadlineHold(): boolean {
+		const at = this.#noticeAt();
+		if (at === undefined || this.#now().getTime() < at) return false;
+		const d = this.state!.deadlineNotice?.decision;
+		return d !== "continue" && d !== "final";
+	}
+
+	/** Why nothing new starts (for /run status, /step, the status line); undefined when not held. */
+	holdText(): string | undefined {
+		const s = this.state;
+		if (!s || !this.deadlineHold()) return undefined;
+		const left = Date.parse(s.competition.deadline!) - this.#now().getTime();
+		if (left < 0) return "the final deadline has passed: nothing new starts";
+		return s.deadlineNotice?.decision === "stop"
+			? `the deadline is in ${timeLeft(left)} and you chose /run deadline stop: no new experiment and no new round starts. To go on: /run deadline continue | final`
+			: `the deadline is in ${timeLeft(left)}: WAITING FOR YOUR DECISION — ${DEADLINE_COMMANDS} (what is in progress finishes; no new experiment and no new round starts until then)`;
+	}
+
+	/** The facts of the notice, from the state and progress.json. */
+	#deadlineFacts() {
+		const s = this.state!;
+		const c = s.competition;
+		const cfg = this.config;
+		const now = this.#now().getTime();
+		let best: string | undefined;
+		if (s.best) {
+			const progress = readProgress(this.store.path("progress.json"));
+			const entry = progress.filter((p) => p.lb === s.best!.lb && p.round === s.best!.round).at(-1);
+			const seen = [...progress].reverse().find((p) => p.rank !== undefined || p.top1 !== undefined);
+			best = [
+				`best LB ${s.best.lb} (round ${s.best.round}${entry?.exp !== undefined ? ` e${entry.exp}` : ""}${entry?.proposal ? `, ${entry.proposal}` : ""})`,
+				seen?.rank !== undefined ? `rank ${seen.rank}` : "rank not known",
+				seen?.top1 !== undefined ? `rank-1 score ${seen.top1}, gap ${Number(Math.abs(seen.top1 - s.best.lb).toPrecision(4))}` : "gap to rank 1 not known",
+				...(seen ? [`leaderboard read ${localTime(seen.at, now)}`] : []),
+			].join(" · ");
+		}
+		const day = new Date(now).toISOString().slice(0, 10);
+		const today = s.steps.filter((x) => x.kind === "submit" && x.status === "done" && (x.result?.status === "submitted" || x.result?.status === "scored") && (x.endedAt ?? "").slice(0, 10) === day).length;
+		const submissions =
+			c.dailySubmissionLimit !== undefined ? `submissions today (UTC day): ${today} of ${c.dailySubmissionLimit}, counted from this workflow` : today > 0 ? `submissions today (UTC day): ${today}, counted from this workflow (daily limit not known)` : undefined;
+		const info = s.rounds?.find((x) => x.round === s.round);
+		let experiments: string | undefined;
+		if (info && !info.closedAt && info.experiments.length > 0) {
+			const count = (...st: string[]) => info.experiments.filter((e) => st.includes(e.status)).length;
+			experiments = `experiments: ${count("running", "deferred", "scoring")} in progress, ${count("queued")} queued — round ${info.round}: ${experimentsLine(info)}`;
+		} else {
+			const open = s.steps.filter((x) => OPEN.has(x.status));
+			if (open.length > 0) experiments = `experiments: none ordered in round ${s.round} yet · open steps: ${open.map((x) => `${x.key} (${x.status})`).join(", ")}`;
+		}
+		const n = s.deadlineNotice;
+		return {
+			competition: c.name,
+			deadline: c.deadline!,
+			now,
+			noticeDays: cfg.deadlineNoticeDays,
+			finalPhaseHours: cfg.finalPhaseHours,
+			...(best ? { best } : {}),
+			...(submissions ? { submissions } : {}),
+			...(experiments ? { experiments } : {}),
+			...(n?.decision && n.decidedAt ? { decision: { choice: n.decision, at: n.decidedAt } } : {}),
+		};
+	}
+
+	/**
+	 * Keep the notice in step with the deadline and the clock: post it once when it is due, forget it
+	 * when the deadline moved so far that it is not due any more, and start what was held when nothing
+	 * holds it any longer. Never starts anything while held. Returns whether the state changed.
+	 */
+	#deadlineNotice(): boolean {
+		const s = this.state!;
+		const d = s.competition.deadline;
+		const due = this.#noticeAt();
+		const now = this.#now().getTime();
+		let changed = false;
+		const n = s.deadlineNotice;
+		if (n && d && n.deadline !== d) {
+			if (due === undefined || now < due) {
+				// Asked for another deadline, and the new one is not close: ask again when it is.
+				delete s.deadlineNotice;
+				this.store.journal("deadline-notice-reset", { was: n, deadline: d });
+				this.#log(`competition: the final deadline moved to ${localTime(d)}; the deadline notice comes again ${this.config.deadlineNoticeDays} day(s) before it${n.decision ? ` (your earlier decision "${n.decision}" no longer applies)` : ""}`, "warning");
+			} else {
+				n.deadline = d;
+				if (!n.decision) delete n.at; // still close: the notice is shown again with the new date
+			}
+			changed = true;
+		}
+		if (s.status !== "active" || s.draining) return changed;
+		if (due !== undefined && now >= due && d && now <= Date.parse(d) && !s.deadlineNotice?.at) {
+			s.deadlineNotice = { ...(s.deadlineNotice ?? {}), deadline: d, at: this.#iso() };
+			const facts = this.#deadlineFacts();
+			this.store.journal("deadline-notice", { deadline: d, noticeDays: this.config.deadlineNoticeDays, decision: s.deadlineNotice.decision ?? null, best: s.best ?? null });
+			this.#report(() => reportFormat.deadline(facts), { kind: "deadline", step: "deadline", round: s.round, status: "notice", deadline: d });
+			const hold = this.holdText();
+			if (hold) this.#log(`competition: ${hold}`, "warning");
+			changed = true;
+		}
+		if (!this.deadlineHold() && this.#somethingHeld()) {
+			this.#releaseHold();
+			changed = true;
+		}
+		return changed;
+	}
+
+	/** A round or an experiment that only waits for the user's answer to the deadline notice. */
+	#somethingHeld(): boolean {
+		const s = this.state!;
+		return (s.rounds ?? []).some((info) => !info.closedAt && (info.held === true || (info.round === s.round && info.experiments.some((e) => e.status === "queued") && !info.experiments.some((e) => e.status === "running"))));
+	}
+
+	/** Nothing holds the workflow back any more: start the round, or the experiment, that waited. */
+	#releaseHold() {
+		const s = this.state!;
+		if (s.status !== "active" || s.draining || this.deadlineHold()) return;
+		for (const info of [...(s.rounds ?? [])]) {
+			if (info.closedAt) continue;
+			if (info.held) this.#startRound(info.round, { forced: info.forced === true });
+			else if (info.round === s.round) this.#advanceRound(info.round);
+			if (s.status !== "active") return;
+		}
+		this.#ensureProgress();
+	}
+
+	/** The notice as text (for /run deadline without an argument). */
+	#deadlineText(): string {
+		const s = this.state!;
+		const due = this.#noticeAt();
+		const now = this.#now().getTime();
+		const text = reportFormat.deadline(this.#deadlineFacts());
+		if (due === undefined) return `${text}\n(deadlineNoticeDays is 0: the workflow never waits for this decision; the commands still work)`;
+		if (now < due) return `${text}\n(not due yet: the notice comes at ${localTime(due)}, and the workflow waits for your decision only from then on; a decision given now is kept)`;
+		return s.draining ? `${text}\n(the workflow is ending: ${s.draining.reason})` : text;
+	}
+
+	/**
+	 * /run deadline [continue|final|stop]: show the notice, or record the user's decision.
+	 *   continue  rounds run as before (the final phase still starts finalPhaseHours before the deadline)
+	 *   final     the final phase from now on (every agent is told to secure the final submissions)
+	 *   stop      nothing new is started; what is launched is collected and cleaned up, then the workflow stops
+	 */
+	deadline(arg?: string): string {
+		const choice = arg?.trim().toLowerCase();
+		if (choice && !(DEADLINE_CHOICES as readonly string[]).includes(choice)) throw new Error(`usage: /run deadline [continue|final|stop] (no argument shows the notice)`);
+		if (!choice) {
+			if (!this.#busy && !this.#ticking) this.reload();
+			const s = this.state;
+			if (!s) return "no workflow in this repository: /run start <competition url>";
+			if (!s.competition.deadline || !Number.isFinite(Date.parse(s.competition.deadline))) return "no final deadline is known for this competition: there is no deadline notice and nothing to decide";
+			return this.#deadlineText();
+		}
+		const s = this.#prepareMutation(true);
+		if (!s) throw new Error("no workflow in this repository: /run start <competition url>");
+		const d = s.competition.deadline;
+		if (!d || !Number.isFinite(Date.parse(d))) throw new Error("no final deadline is known for this competition: nothing to decide");
+		const now = this.#now().getTime();
+		if (now > Date.parse(d)) throw new Error(`the final deadline has passed (${localTime(d)}): nothing new can be started`);
+		if (s.status === "done") throw new Error(`the workflow is finished (${s.stopReason ?? "done"})`);
+		// Stopping because the user said so can be called off by the user (not the end at the deadline itself).
+		const stopping = s.draining;
+		if (stopping && (choice === "stop" || stopping.status !== "stopped")) throw new Error(`the workflow is already stopping (${stopping.reason})${stopping.status === "stopped" ? "; to call that off: /run deadline continue | final" : ""}`);
+		const previous = s.deadlineNotice?.decision;
+		const notice: DeadlineNotice = { ...(s.deadlineNotice ?? {}), deadline: d, decision: choice as DeadlineNotice["decision"], decidedAt: this.#iso() };
+		s.deadlineNotice = notice;
+		const left = timeLeft(Date.parse(d) - now);
+		let out: string;
+		if (choice === "stop") {
+			if (s.status === "active") {
+				this.#beginDrain("stopped at the deadline notice (/run deadline stop)", "stopped");
+				// While an agent works, the next check decides (its step may be launching a training).
+				const stopped = !this.#busy && this.#finishDrain();
+				const waiting = this.#drainSteps().map((x) => x.key);
+				out = stopped
+					? `deadline decision: stop — nothing was launched, the workflow has stopped (${left} to the deadline). /run resume, then /run deadline continue | final, starts it again`
+					: `deadline decision: stop — nothing new is started; the workflow stops once ${waiting.length > 0 ? `${waiting.join(", ")} ${waiting.length === 1 ? "is" : "are"} collected and cleaned up` : "the step running now has finished"} (${left} to the deadline)`;
+			} else out = `deadline decision: stop — the workflow is already stopped (${left} to the deadline)`;
+		} else {
+			const steps = s.steps.length;
+			if (stopping) {
+				// /run deadline stop is called off before the workflow stopped: what is in progress goes on to
+				// its end (review, submission) again. Experiments it had skipped stay skipped.
+				delete s.draining;
+				this.store.journal("deadline-stop-cancelled", { reason: stopping.reason, since: stopping.since });
+			}
+			if (s.status === "active") this.#releaseHold();
+			const started = s.steps.slice(steps).map((x) => x.key);
+			const called = stopping ? " The stop is called off (experiments it skipped stay skipped)." : "";
+			const then = `${called}${s.status !== "active" ? " The workflow is stopped: /run resume continues it." : started.length > 0 ? ` Started: ${started.join(", ")}.` : " What is in progress goes on; the next experiment or round starts after it."}`;
+			out =
+				choice === "continue"
+					? `deadline decision: continue — rounds run as before (${left} to the deadline; the final phase starts ${this.config.finalPhaseHours}h before it).${then}`
+					: `deadline decision: final — the final phase starts now (${left} to the deadline): every agent is told to favour choosing and securing the final submissions over new long experiments.${then}`;
+		}
+		// The decision is journaled with the state it led to.
+		this.store.save(s, "deadline-decision", { decision: choice, previous: previous ?? null, deadline: d, hoursLeft: Math.round((Date.parse(d) - now) / 360_000) / 10, workflow: s.status });
+		return out;
+	}
+
 	/** Inputs that follow an experiment from step to step. */
 	#carry(step: Step): Record<string, unknown> {
-		const { proposal, location, planKey, attempt } = step.input;
-		return { proposal, location, planKey, attempt };
+		const { proposal, location, planKey, attempt, exp, evalMode } = step.input;
+		return { proposal, location, planKey, attempt, ...(typeof exp === "number" ? { exp, evalMode } : {}) };
+	}
+
+	/** The next step of the same experiment: rN.eK.<kind>[.attempt] in the round loop, rN.<kind> before it. */
+	#next(kind: Exclude<StepKind, "agy">, from: Step, input: Record<string, unknown>): Step {
+		const exp = expOf(from);
+		if (exp === undefined) return this.#add(kind, from.round, input);
+		const attempt = Number(input.attempt ?? 1);
+		return this.#add(kind, from.round, input, `e${exp}.${kind}${attempt > 1 ? `.${attempt}` : ""}`);
 	}
 
 	#proceed(step: Step, carry: Record<string, unknown>) {
-		if (carry.next === "fix") this.#fixOrAbandon(step, String(carry.reason ?? "training failed"));
-		else this.#add("review", step.round, { ...this.#carry(step), collectKey: carry.collectKey, cv: carry.cv });
+		const draining = this.state!.draining;
+		if (draining) {
+			// The results are downloaded and the remote resources cleaned up; no review, fix or submission follows.
+			if (expOf(step) !== undefined) {
+				const e = this.#experiment(step);
+				if (!TERMINAL.has(e.status)) Object.assign(e, { status: "closed", reason: `${draining.reason}: results collected, not reviewed or submitted` });
+			}
+			return;
+		}
+		if (carry.next === "fix") this.#fixOrClose(step, String(carry.reason ?? "training failed"));
+		else this.#next("review", step, { ...this.#carry(step), collectKey: carry.collectKey, cv: carry.cv, cvUnavailableReason: carry.cvUnavailableReason });
 	}
 
-	#fixOrAbandon(step: Step, reason: string) {
+	/** A fixable problem: the solver tries again (bounded); then the experiment is closed (before the loop: the round abandoned). */
+	#fixOrClose(step: Step, reason: string) {
 		const attempt = Number(step.input.attempt ?? 1);
-		if (attempt < 1 + this.config.maxFixAttempts) this.#add("solve", step.round, { ...this.#carry(step), attempt: attempt + 1, fix: reason });
+		if (attempt < 1 + this.config.maxFixAttempts) {
+			if (expOf(step) !== undefined) this.#experiment(step).attempts = attempt + 1;
+			this.#next("solve", step, { ...this.#carry(step), attempt: attempt + 1, fix: reason });
+		} else if (expOf(step) !== undefined) this.#endExperiment(step, "closed", `closed after ${attempt} attempt(s): ${reason}`);
 		else this.#finishRound(step, undefined, `round ${step.round} abandoned after ${attempt} attempt(s): ${reason}`);
 	}
 
@@ -731,7 +1656,7 @@ export class Engine {
 
 	#debateSettings() {
 		const cfg = this.config;
-		return { debateTurns: cfg.debateTurns };
+		return { debateTurns: cfg.debateTurns, proposalsPerRound: cfg.proposalsPerRound };
 	}
 
 	#debateTurns(step: Step): number {
@@ -741,20 +1666,16 @@ export class Engine {
 		return Number(step.input.debateTurns ?? legacy);
 	}
 
+	/**
+	 * The end of a round started before the round loop (one experiment per round, steps without
+	 * `exp`): the old accounting, then the next round uses the loop.
+	 */
 	#finishRound(step: Step, score: { lb: number; rank?: number; top1?: number; cv?: number } | undefined, why?: string) {
 		const s = this.state!;
 		const cfg = this.config;
 		if (score) {
-			const entry: ProgressEntry = { at: this.#iso(), round: step.round, lb: score.lb, key: String(step.input.key ?? step.key) };
-			if (typeof step.input.proposal === "string") entry.proposal = step.input.proposal;
-			if (score.cv !== undefined) entry.cv = score.cv;
-			if (score.rank !== undefined) entry.rank = score.rank;
-			if (score.top1 !== undefined) entry.top1 = score.top1;
-			const all = appendProgress(this.store.path("progress.json"), entry);
-			writeProgressDocs(this.store.projectDir, s.competition, all, this.#now());
-			const better = !s.best || (s.competition.metricDirection === "min" ? score.lb < s.best.lb : score.lb > s.best.lb);
+			const better = this.#recordScore(step, score);
 			if (better) {
-				s.best = { lb: score.lb, round: step.round };
 				s.noImprovement = 0;
 				s.researchedInStreak = false;
 			} else s.noImprovement++;
@@ -767,18 +1688,7 @@ export class Engine {
 			s.noImprovement++;
 			if (why) this.#log(`competition: ${why}`, "warning");
 		}
-		s.round = step.round + 1;
-		// N rounds without improvement → new research is forced; N more after it → stop and ask the user.
-		if (s.researchedInStreak && s.noImprovement >= 2 * cfg.noImprovementRounds) {
-			this.#stop(`no improvement for ${s.noImprovement} rounds, even after new research`);
-			return;
-		}
-		if (!s.researchedInStreak && s.noImprovement >= cfg.noImprovementRounds) {
-			s.researchedInStreak = true;
-			this.#startDebate(s.round, true);
-			return;
-		}
-		this.#add("plan", s.round, {});
+		this.#nextRound(step.round + 1);
 	}
 
 	#recordUsage(step: Step, r: Record<string, unknown>) {
@@ -887,12 +1797,24 @@ export class Engine {
 		if (!s || s.status !== "active" || this.#disposed) return;
 		if (!this.#migrateLegacyReviews()) return;
 		const now = this.#now().getTime();
-		let changed = false;
+		let changed = this.#migrateLoop();
+		if (this.#compactDiscussions()) changed = true;
+		if (changed) this.store.save(s, "tick"); // before anything else can fail: the migration is durable
 
-		if (s.competition.deadline && now > Date.parse(s.competition.deadline)) {
-			this.#stop(`the final deadline passed (${s.competition.deadline})`, "done");
+		// The final deadline: nothing new is started. A training that is already running remotely is
+		// still collected and cleaned up (its download and cleanup steps run); then the workflow stops.
+		if (s.competition.deadline && now > Date.parse(s.competition.deadline) && !s.draining) {
+			this.#beginDrain(`the final deadline passed (${s.competition.deadline})`);
+			changed = true;
+		}
+		if (s.draining && this.#finishDrain()) {
 			this.store.save(s, "deadline");
 			return;
+		}
+		// The deadline notice: posted once when it is due; nothing new starts until the user answers.
+		if (this.#deadlineNotice()) {
+			changed = true;
+			this.store.save(s, "tick");
 		}
 
 		for (const step of s.steps) {
@@ -903,6 +1825,7 @@ export class Engine {
 
 		for (const step of s.steps) {
 			if (step.status !== "sleeping" || !step.wait || Date.parse(step.wait.nextCheckAt) > now) continue;
+			if (s.draining && !this.#drainSteps().includes(step)) continue; // ending: no other step is woken
 			const outcome = await runCheck(step.wait.check, this.#deps.exec, { shell: this.#deps.checkShell?.(), cwd: this.#deps.projectDir });
 			if (this.#disposed) return;
 			this.store.assertOwned(); // a checker from an old owner must not advance or archive anything
@@ -910,13 +1833,156 @@ export class Engine {
 			changed = true;
 		}
 
-		const scouted = s.steps.some((x) => (x.kind === "scout" || x.kind === "adopt-scout") && x.status === "done");
-		const open = s.steps.some((x) => x.kind === "discussions" && OPEN.has(x.status));
-		if (scouted && !open && ((s.discussionsNextAt && now >= Date.parse(s.discussionsNextAt)) || this.pendingRequests().length > 0)) {
-			this.#add("discussions", s.round, {}, "discussions");
-			changed = true;
+		// No discussions are scheduled here: the scout reads the forum once, at the start of each round
+		// (#startRound). A pending request never triggers a check by itself: it waits for the next round.
+		if (s.draining && this.#finishDrain()) {
+			this.store.save(s, "deadline");
+			return;
 		}
 		if (changed) this.store.save(s, "tick");
+	}
+
+	/**
+	 * What must still finish when the workflow is ending: a training that was launched (its job runs
+	 * remotely and holds resources), and the download and cleanup of one. Steps that need the user,
+	 * and trainings that were never launched, do not hold the end back.
+	 */
+	#drainSteps(): Step[] {
+		return this.state!.steps.filter(
+			(x) =>
+				(x.kind === "train" && x.status === "sleeping" && !!x.wait && x.wait.check.kind !== "time" && !x.quotaRecovery) ||
+				((x.kind === "collect" || x.kind === "cleanup") && (x.status === "pending" || x.status === "running" || x.status === "sleeping")),
+		);
+	}
+
+	/** The workflow is ending: skip what has not started, keep only what must still be collected. */
+	#beginDrain(reason: string, status: "done" | "stopped" = "done") {
+		const s = this.state!;
+		s.draining = { reason, since: this.#iso(), ...(status === "stopped" ? { status } : {}) };
+		for (const info of s.rounds ?? []) {
+			if (info.closedAt) continue;
+			for (const e of info.experiments) if (e.status === "queued") Object.assign(e, { status: "skipped", reason });
+		}
+		const pending = this.#drainSteps().map((x) => x.key);
+		this.store.journal("deadline-draining", { reason, waitingFor: pending });
+		if (pending.length > 0) this.#log(`competition: ${reason}: nothing new is started (no solve, training or submission). The workflow stops once ${pending.join(", ")} ${pending.length === 1 ? "is" : "are"} collected and cleaned up`, "warning");
+	}
+
+	/** Stop for good once nothing is left to collect or clean up. Returns whether it stopped. */
+	#finishDrain(): boolean {
+		const s = this.state!;
+		if (!s.draining || this.#drainSteps().length > 0) return false;
+		const { reason, status } = s.draining;
+		const left = s.steps.filter((x) => (x.kind === "train" || x.kind === "collect" || x.kind === "cleanup") && OPEN.has(x.status));
+		delete s.draining;
+		this.#stop(reason, status ?? "done");
+		if (left.length > 0) this.#log(`competition: still open: ${left.map((x) => `${x.key} (${x.status === "waiting_user" ? "needs you" : x.status})`).join(", ")} — check and clean up their remote resources yourself`, "warning");
+		return true;
+	}
+
+	/**
+	 * A state written before the round loop (no `loop: 2`), migrated once, under the lock:
+	 *   - open steps of the old timed discussion schedule are retired (skipped, never counted as
+	 *     done) and `discussionsNextAt` is dropped: nothing schedules discussions by time any more;
+	 *   - every other step is left exactly as it is: an experiment in flight (rN.solve … rN.report,
+	 *     no `exp`) finishes its round with the old semantics, and no train/submit is replayed;
+	 *   - when nothing is left to do, the next round starts with the loop.
+	 */
+	#migrateLoop(): boolean {
+		const s = this.state!;
+		if (s.loop === 2) return false;
+		this.store.assertOwned();
+		const retired: string[] = [];
+		for (const step of s.steps) {
+			if (step.kind !== "discussions" || !OPEN.has(step.status) || step === this.#busy) continue;
+			retired.push(`${step.key}:${step.status}`);
+			step.status = "skipped";
+			step.userAction = "Retired by the round-loop migration (discussions are read once at the start of each round); NOT completed.";
+			delete step.wait;
+			delete step.parkedWait;
+		}
+		const discussionsNextAt = s.discussionsNextAt;
+		delete s.discussionsNextAt;
+		s.loop = 2;
+		s.rounds ??= [];
+		const inFlight = s.steps.filter((x) => OPEN.has(x.status)).map((x) => `${x.key}:${x.status}`);
+		void this.config; // say now which old workflow.json keys are ignored (discussionCheckHours)
+		this.store.journal("loop-migration", { retired, discussionsNextAt, inFlight, round: s.round, evaluation: s.evaluation?.mode ?? "unknown" });
+		this.#log(
+			`competition: this workflow was started before the round loop; migrated${retired.length ? ` (retired ${retired.length} scheduled discussion check(s))` : ""}. ${inFlight.length ? `The steps in progress (${inFlight.slice(0, 4).join(", ")}${inFlight.length > 4 ? ", …" : ""}) finish round ${s.round} as before; the next round uses the new loop` : "The next round uses the new loop"}: discussions once per round, a shared evaluation standard (built at the start of that round), several experiments per round.`,
+			"warning",
+		);
+		this.#ensureProgress();
+		return true;
+	}
+
+	/** An active workflow with nothing left open goes on: the current round, or the next one. */
+	#ensureProgress() {
+		const s = this.state!;
+		if (s.status !== "active" || s.draining || s.steps.some((x) => OPEN.has(x.status))) return;
+		// Close to the deadline and no answer from the user yet: nothing is started (see #releaseHold).
+		if (this.deadlineHold()) return;
+		const round = Math.max(s.round, 1);
+		const info = s.rounds?.find((x) => x.round === round);
+		if (info && !info.closedAt && info.experiments.length > 0) {
+			// Experiments are recorded but none is in progress (e.g. after a stop): go on with them.
+			for (const e of info.experiments) if (!TERMINAL.has(e.status) && e.status !== "queued") Object.assign(e, { status: "closed", reason: e.reason ?? "its steps were not found when the workflow continued" });
+			this.#advanceRound(round);
+			if (s.steps.some((x) => OPEN.has(x.status)) || s.status !== "active") return;
+		}
+		if (info && !info.closedAt && info.experiments.length === 0 && s.steps.some((x) => x.round === round && x.kind === "plan" && x.status === "done")) {
+			// The round's discussions and debate were done and the planner did not run anything: ask it again.
+			this.#add("plan", round, { proposalsPerRound: this.config.proposalsPerRound });
+			return;
+		}
+		this.#startRound(info?.closedAt ? round + 1 : round);
+	}
+
+	/**
+	 * Keep state.json small: finished discussion steps beyond the most recent DISCUSSIONS_KEPT move to
+	 * archive/discussions.jsonl (one JSON step per line). Old runs piled up thousands of them, and the
+	 * whole state is rewritten on every transition. Their keys are never reused (archivedKeys).
+	 */
+	#compactDiscussions(): boolean {
+		const s = this.state!;
+		const finished = s.steps.filter((x) => x.kind === "discussions" && (x.status === "done" || x.status === "skipped") && x !== this.#busy);
+		if (finished.length < DISCUSSIONS_KEPT + DISCUSSIONS_SLACK) return false;
+		this.store.assertOwned();
+		const move = new Set(finished.slice(0, finished.length - DISCUSSIONS_KEPT));
+		const file = this.store.path("archive", "discussions.jsonl");
+		mkdirSync(this.store.path("archive"), { recursive: true });
+		// A crash after appending and before saving the state repeats the move: skip what is there already.
+		// Only a complete line counts: a crash in the middle of an append leaves a torn last line, and
+		// that step is written again (on a line of its own).
+		const already = new Set<string>();
+		let tornEnd = false;
+		if (existsSync(file)) {
+			const text = readFileSync(file, "utf8");
+			tornEnd = text.length > 0 && !text.endsWith("\n");
+			for (const line of text.split("\n")) {
+				if (!line.trim()) continue;
+				try {
+					const key = (JSON.parse(line) as { key?: unknown }).key;
+					if (typeof key === "string") already.add(key);
+				} catch {
+					// torn or damaged line: not archived
+				}
+			}
+		}
+		const lines: string[] = [];
+		s.archivedKeys ??= {};
+		for (const step of move) {
+			if (!already.has(step.key)) lines.push(JSON.stringify(step));
+			const m = /^(.*?)(?:\.(\d+))?$/.exec(step.key)!;
+			const base = /\.discussions$/.test(m[1]!) ? m[1]! : step.key;
+			const n = base === step.key ? 1 : Number(m[2] ?? 1);
+			s.archivedKeys[base] = Math.max(s.archivedKeys[base] ?? 0, n);
+		}
+		if (lines.length > 0) appendFileSync(file, `${tornEnd ? "\n" : ""}${lines.join("\n")}\n`);
+		s.steps = s.steps.filter((x) => !move.has(x));
+		this.store.journal("compact-discussions", { moved: move.size, kept: DISCUSSIONS_KEPT, file: "archive/discussions.jsonl", steps: s.steps.length });
+		this.#log(`competition: moved ${move.size} finished discussion check(s) out of state.json into .pi/competition/archive/discussions.jsonl (the ${DISCUSSIONS_KEPT} most recent stay)`);
+		return true;
 	}
 
 	/**
@@ -987,7 +2053,7 @@ export class Engine {
 				// Final report: always posted (also with /run report-every off).
 				this.#report(() => reportFormat.progress(step, this.state!.competition.name, outcome, this.#now().getTime()), { kind: "final", step: step.key, round: step.round, status: outcome.state });
 				this.#done(step);
-				this.#add("collect", step.round, { ...this.#carry(step), trainKey: step.key, trainingFailed: outcome.state === "failed" });
+				this.#next("collect", step, { ...this.#carry(step), trainKey: step.key, trainingFailed: outcome.state === "failed" });
 				this.#log(`competition: training ${outcome.state === "failed" ? "FAILED" : "finished"} (${step.key}); collecting the results`, outcome.state === "failed" ? "warning" : "info");
 			} else {
 				if (step.kind === "report" && outcome.state === "complete" && outcome.data?.lb !== undefined) step.input = { ...step.input, lb: outcome.data.lb };
@@ -1022,6 +2088,8 @@ export class Engine {
 				return;
 			}
 		} else wait.checkErrors = 0;
+		// A score that does not come: looked for at the configured interval, for scoreCheckMaxHours.
+		if (step.kind === "report" && this.#scoreTimeUp(step, outcome)) return;
 		if (wait.deadline && this.#now().getTime() > Date.parse(wait.deadline)) {
 			const parked = { ...wait };
 			this.#waitUser(step, `still not finished at its deadline (${wait.deadline}): ${wait.reason}. Check it; to keep waiting: /run recheck ${step.key}; when it has finished: /run done ${step.key}; to start it again: /run retry ${step.key}`);
@@ -1057,13 +2125,17 @@ export class Engine {
 		return `training progress reports: ${reportEveryText(value ?? undefined)}; start and final reports are always posted`;
 	}
 
-	/** Earliest time a sleeping step or the discussion schedule needs attention. */
+	/** Earliest time a sleeping step (or the deadline) needs attention. */
 	nextWakeAt(): number | undefined {
 		const s = this.state;
 		if (!s || s.status !== "active") return undefined;
-		const times = s.steps.filter((x) => x.status === "sleeping" && x.wait).map((x) => Date.parse(x.wait!.nextCheckAt));
-		if (s.discussionsNextAt && !s.steps.some((x) => x.kind === "discussions" && OPEN.has(x.status))) times.push(Date.parse(s.discussionsNextAt));
-		if (s.competition.deadline) times.push(Date.parse(s.competition.deadline) + 1000);
+		// Ending: only the checks of what is still being collected (never a wake-up per second for a deadline that has passed).
+		const waking = s.draining ? this.#drainSteps() : s.steps;
+		const times = waking.filter((x) => x.status === "sleeping" && x.wait).map((x) => Date.parse(x.wait!.nextCheckAt));
+		if (s.competition.deadline && !s.draining) times.push(Date.parse(s.competition.deadline) + 1000);
+		// The deadline notice, when it has not been given yet.
+		const notice = this.#noticeAt();
+		if (notice !== undefined && !s.draining && !s.deadlineNotice?.at && this.#now().getTime() <= Date.parse(s.competition.deadline!)) times.push(notice);
 		return times.length > 0 ? Math.min(...times) : undefined;
 	}
 
@@ -1102,15 +2174,23 @@ export class Engine {
 		if (step.quotaRecovery) {
 			step.retries = 0;
 			this.#requeue(step); // user acknowledgement cannot confirm a quota-interrupted job
+		} else if (step.kind === "train" && step.rewait?.kind === "blocked" && !step.error && step.result?.status === "blocked") {
+			// It is waiting for busy resources right now (its last answer was "blocked", nothing failed
+			// since): nothing was launched, so "done" can only mean "try again now".
+			delete step.rewait;
+			step.retries = 0;
+			this.#requeue(step);
 		} else if (step.kind === "train") {
+			delete step.rewait;
 			this.#done(step);
-			this.#add("collect", step.round, { ...this.#carry(step), trainKey: step.key, trainingFailed: false, userRan: true });
+			this.#next("collect", step, { ...this.#carry(step), trainKey: step.key, trainingFailed: false, userRan: true });
 		} else if (step.kind === "cleanup") {
 			this.#done(step);
 			this.#proceed(step, step.input);
 		} else {
 			step.retries = 0;
 			delete step.error;
+			delete step.rewait; // the user acted: a fresh count of "later" answers
 			this.#requeue(step);
 		}
 		this.store.save(s, "user-done", { step: key });
@@ -1141,7 +2221,7 @@ export class Engine {
 			throw new Error(`${key} has no job check to run again; give one: /run recheck ${key} '{"kind":"command","command":"…"}'`);
 		}
 		const fromResult = (name: string) => step.result?.[name] ?? submitted?.[name];
-		const everySec = was?.checkEverySec ?? (typeof fromResult("checkEverySec") === "number" ? (fromResult("checkEverySec") as number) : step.kind === "report" ? REPORT_CHECK_SEC : this.config.defaultCheckEverySec);
+		const everySec = step.kind === "report" ? this.#scoreEverySec() : (was?.checkEverySec ?? (typeof fromResult("checkEverySec") === "number" ? (fromResult("checkEverySec") as number) : this.config.defaultCheckEverySec));
 		// A deadline that has passed is not applied again: the user chose to keep waiting.
 		const limit = was?.deadline ?? (typeof step.result?.deadline === "string" ? step.result.deadline : undefined);
 		const deadline = limit && Date.parse(limit) > this.#now().getTime() ? limit : undefined;
@@ -1149,6 +2229,8 @@ export class Engine {
 		if (check && step.result) step.result = { ...step.result, check };
 		delete step.userAction;
 		delete step.parkedWait;
+		// The user keeps waiting for the score: another scoreCheckMaxHours from now.
+		if (step.kind === "report") step.rewait = { kind: "score", since: this.#iso(), count: 0 };
 		this.#sleep(step, reason, next, everySec, this.#iso(), deadline);
 		this.store.save(s, "recheck", { step: key, check: next });
 		return `${key}: watching again${check ? ` with ${JSON.stringify(check)}` : ""}; first check now`;
@@ -1205,6 +2287,7 @@ export class Engine {
 		step.retries = 0;
 		delete step.error;
 		delete step.agentBusy; // an explicit retry starts the agent afresh
+		delete step.rewait; // and a fresh count of "run me again later" answers (busy resources, limit, score)
 		this.#requeue(step);
 		this.store.save(s, "retry", { step: key });
 		return `${key}: will run again`;
@@ -1215,6 +2298,7 @@ export class Engine {
 		if (!s) throw new Error("no workflow in this repository: /run start <competition url>");
 		s.autoloop = on;
 		if (on && s.status === "stopped") this.#reactivate();
+		if (on && !this.#busy) this.#deadlineNotice(); // resumed close to the deadline: the notice, once
 		this.store.save(s, on ? "autoloop-on" : "autoloop-off");
 	}
 
@@ -1230,17 +2314,46 @@ export class Engine {
 			this.#reactivate();
 			this.store.save(s, "step-reactivate");
 		}
+		if (this.#deadlineNotice()) this.store.save(s, "step-prepare");
 		return undefined;
 	}
 
-	/** A stopped workflow continues: active again, with a fresh no-improvement budget and a plan if nothing is open. */
+	/** A stopped workflow continues: active again, with a fresh no-improvement budget; when nothing is open, the round goes on (or the next starts). */
 	#reactivate() {
 		const s = this.state!;
 		s.status = "active";
 		delete s.stopReason;
 		s.noImprovement = 0;
 		s.researchedInStreak = false;
-		if (!s.steps.some((x) => OPEN.has(x.status))) this.#add("plan", Math.max(s.round, 1), {});
+		// A state from before the round loop is migrated first (it may only have an old timed check open).
+		if (!this.#migrateLoop()) this.#ensureProgress();
+	}
+
+	// ---- the evaluation standard -----------------------------------------------------------------------
+
+	/** /run validation: the shared evaluation standard, as recorded. */
+	validationStatus(): string {
+		const s = this.state;
+		if (!s) return "no workflow in this repository: /run start <competition url>";
+		const open = s.steps.find((x) => (x.kind === "validation" || x.kind === "validation-review") && OPEN.has(x.status));
+		return [
+			`Evaluation standard: ${evaluationLine(s.evaluation)}`,
+			...(s.evaluation?.mode === "ready" ? [`  docs/Evaluation.md · .pi/competition/evaluation.json · built by ${s.evaluation.builtBy ?? "?"}, verified by ${s.evaluation.verifiedBy ?? "?"}${s.evaluation.at ? ` (${s.evaluation.at.slice(0, 16).replace("T", " ")})` : ""}`] : []),
+			...(open ? [`  in progress: ${open.key} (${open.agent}, ${open.status})`] : []),
+			"  /run validation rebuild — build and verify it (again) at the start of the next round",
+		].join("\n");
+	}
+
+	/**
+	 * /run validation rebuild: the solver builds the standard (again) and the reviewer verifies it at
+	 * the start of the next round. Experiments already planned keep the mode they were planned with.
+	 */
+	rebuildValidation(): string {
+		const s = this.#prepareMutation(true, false);
+		if (!s) throw new Error("no workflow in this repository: /run start <competition url>");
+		s.evaluation = { ...(s.evaluation ?? { mode: "unknown" }), rebuild: true };
+		this.store.save(s, "validation-rebuild-requested", { mode: s.evaluation.mode });
+		return `the evaluation standard is built and verified at the start of the next round (now: ${s.evaluation.mode}); this round's experiments keep the mode they were planned with`;
 	}
 
 	stop(reason = "stopped by the user") {
@@ -1261,15 +2374,41 @@ export class Engine {
 			`Competition: ${c.name}${c.url ? ` (${c.url})` : ""} · ${c.platform}${c.codeCompetition ? " · code competition" : ""}${c.metricName ? ` · ${c.metricName} (${c.metricDirection})` : ""}${c.deadline ? ` · deadline ${t(c.deadline)}` : ""}`,
 			`Workflow: ${s.status}${s.stopReason ? ` (${s.stopReason})` : ""} · autoloop ${s.autoloop ? "on" : "off"} · round ${s.round}${s.best ? ` · best LB ${s.best.lb} (round ${s.best.round})` : ""}${s.noImprovement ? ` · ${s.noImprovement} round(s) without improvement` : ""}`,
 		];
+		if (s.draining) lines.push(`Finishing: ${s.draining.reason} — nothing new is started; waiting for ${this.#drainSteps().map((x) => x.key).join(", ") || "nothing"} to be collected and cleaned up`);
+		const hold = s.status === "done" ? undefined : this.holdText();
+		const notice = s.deadlineNotice;
+		if (hold) lines.push(`⏰ Deadline (${localTime(c.deadline!)} local): ${hold}`);
+		else if (notice?.decision && c.deadline && notice.deadline === c.deadline) {
+			const left = Date.parse(c.deadline) - this.#now().getTime();
+			lines.push(`⏰ Deadline (${localTime(c.deadline)} local${left > 0 ? `, in ${timeLeft(left)}` : ""}): your decision: ${notice.decision}${notice.decision === "final" ? " (final phase)" : ""} — /run deadline shows the notice`);
+		}
+		lines.push(`Evaluation: ${evaluationLine(s.evaluation)}`);
+		const info = s.rounds?.find((x) => x.round === s.round);
+		if (info && info.experiments.length > 0) lines.push(`Round ${info.round} experiments: ${experimentsLine(info)}`);
 		const busy = this.#busy;
 		if (busy) lines.push(`Running now: ${busy.key} (${busy.agent})`);
 		const by = (st: Step["status"]) => s.steps.filter((x) => x.status === st);
 		for (const x of by("waiting_user")) lines.push(`⏸ ${x.key} (${x.agent}) needs you: ${x.userAction}`);
-		for (const x of by("sleeping")) lines.push(`⏳ ${x.key} (${x.agent}): ${x.wait?.reason} · next check ${t(x.wait?.nextCheckAt)}${x.wait?.lastCheck ? ` · last: ${x.wait.lastCheck.outcome}${x.wait.lastCheck.detail ? ` (${x.wait.lastCheck.detail.slice(0, 80)})` : ""}` : ""}`);
+		const scoreChecks = by("sleeping").filter((x) => x.kind === "report" && x.wait);
+		if (scoreChecks.length > 0) {
+			const now = this.#now().getTime();
+			const cfg = this.config;
+			lines.push(`Score checks (every ${cfg.scoreCheckMinutes}m, for ${cfg.scoreCheckMaxHours}h at most):`);
+			for (const x of scoreChecks) {
+				const w = x.wait!;
+				const code = w.check.kind !== "agent" && w.check.kind !== "time";
+				const since = x.rewait?.kind === "score" ? ` · waiting ${elapsed(now - Date.parse(x.rewait.since))}` : "";
+				lines.push(
+					`  ⏳ ${x.key}${typeof x.input.proposal === "string" ? ` · ${x.input.proposal}` : ""}${typeof x.input.key === "string" ? ` · key ${x.input.key}` : ""} · ${code ? `${w.check.kind} (no model)` : "the submitter looks"} · next check ${localTime(w.nextCheckAt, now)}${since}${w.lastCheck ? ` · last: ${w.lastCheck.outcome}` : ""}`,
+				);
+			}
+		}
+		for (const x of by("sleeping").filter((y) => !scoreChecks.includes(y))) lines.push(`⏳ ${x.key} (${x.agent}): ${x.wait?.reason} · next check ${t(x.wait?.nextCheckAt)}${x.wait?.lastCheck ? ` · last: ${x.wait.lastCheck.outcome}${x.wait.lastCheck.detail ? ` (${x.wait.lastCheck.detail.slice(0, 80)})` : ""}` : ""}`);
 		for (const x of by("pending")) lines.push(`▶ ${x.key} (${x.agent}) ready${x.error ? ` · last problem: ${x.error}` : ""}`);
 		for (const x of s.steps.filter((y) => y.status === "running" && y !== busy)) lines.push(`↻ ${x.key} (${x.agent}) was interrupted; runs again on /step or /run resume`);
 		lines.push(`Training reports in the chat: ${reportEveryText(this.config.reportEverySec)} (/run report-every <duration|off|default>)`);
-		if (s.discussionsNextAt) lines.push(`Next discussion check: ${t(s.discussionsNextAt)}${this.pendingRequests().length ? ` · ${this.pendingRequests().length} request(s) waiting` : ""}`);
+		const requests = this.pendingRequests().length;
+		lines.push(`Discussions: read once at the start of each round${requests ? ` · ${requests} request(s) to the scout wait for the next round` : ""}`);
 		const uncleaned = s.steps.filter((x) => (x.kind === "cleanup" || x.kind === "collect") && x.status === "waiting_user");
 		if (uncleaned.length) lines.push(`Not cleaned up yet: ${uncleaned.map((x) => x.key).join(", ")}`);
 		if (s.protected.length) lines.push(`Protected (never deleted): ${s.protected.join(", ")}`);

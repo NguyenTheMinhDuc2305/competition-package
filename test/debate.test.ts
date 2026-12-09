@@ -17,7 +17,7 @@ function fixture(config: Record<string, unknown> = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "competition-debate-"));
 	const configPath = join(dir, ".pi/competition/workflow.json");
 	mkdirSync(join(dir, ".pi/competition"), { recursive: true });
-	writeFileSync(configPath, JSON.stringify(config));
+	writeFileSync(configPath, JSON.stringify({ proposalsPerRound: 1, ...config }));
 	const calls: string[] = [], tasks: string[] = [], logs: string[] = [], commands: string[] = [];
 	let criticReply: Record<string, unknown> = approved;
 	let e: Engine;
@@ -28,6 +28,8 @@ function fixture(config: Record<string, unknown> = {}) {
 			assert.notEqual(agent, "agy", "removed reviewer must never be dispatched");
 			const step = e.busy!;
 			const result = step.kind.includes("scout") ? scout : step.kind.includes("research") ? { summary: "ideas", proposals: ["proposal01"] }
+				: step.kind === "validation" ? { summary: "split", status: "ready", scheme: "5-fold", command: "python eval.py", metricsPath: "metrics.json" }
+				: step.kind === "validation-review" ? { summary: "sound", verdict: "pass" }
 				: step.kind === "critic" ? criticReply : { summary: "stop", action: "stop", reason: "test end" };
 			writeFileSync(e.store.resultPath(step), JSON.stringify(result));
 			return { status: "done" as const, output: "ok" };
@@ -68,13 +70,14 @@ for (const enabled of [false, true]) for (const turns of [undefined, 1, 3, 6]) t
 	const h = fixture({ agyEnabled: enabled, agyModel: "anything", ...(turns ? { debateTurns: turns } : {}) });
 	try {
 		await h.e.start({ name: "Comp", platform: "other", adopt: false });
-		await h.e.runOne();
+		for (let n = 0; n < 3; n++) await h.e.runOne(); // scout, then the evaluation standard (solver, reviewer)
+		assert.equal(h.e.state!.steps.at(-1)!.key, "r1.research.t1");
 		assert.equal(h.e.state!.steps.at(-1)!.input.debateTurns, turns ?? 2);
 		assert.equal(h.e.state!.steps.at(-1)!.input.agyEnabled, undefined);
-		writeFileSync(h.configPath, JSON.stringify({ agyEnabled: !enabled, debateTurns: 1 }));
+		writeFileSync(h.configPath, JSON.stringify({ agyEnabled: !enabled, debateTurns: 1, proposalsPerRound: 1 }));
 		h.restart();
 		await finish(h);
-		assert.deepEqual(h.calls, ["scout", ...Array.from({ length: turns ?? 2 }, () => ["researcher", "critic"]).flat(), "planner"]);
+		assert.deepEqual(h.calls, ["scout", "solver", "reviewer", ...Array.from({ length: turns ?? 2 }, () => ["researcher", "critic"]).flat(), "planner"]);
 		assert.ok(h.logs.some((s) => /agyEnabled is ignored.*removed/.test(s)));
 		assert.ok(h.logs.some((s) => /agyModel is ignored.*removed/.test(s)));
 		assert.ok(!existsSync(h.e.store.path("agy-session.json")));
@@ -86,8 +89,9 @@ for (const adopt of [false, true]) test(`legacy enabled research snapshot cannot
 	const h = fixture({ agyEnabled: true });
 	try {
 		await h.e.start({ name: "Comp", platform: "other", adopt });
-		await h.e.runOne();
+		for (let n = 0; n < 3; n++) await h.e.runOne(); // scout, then the evaluation standard
 		const research = h.e.state!.steps.at(-1)!;
+		assert.equal(research.kind, adopt ? "adopt-research" : "research");
 		research.input.agyEnabled = true;
 		research.input.debateTurns = 3;
 		h.e.store.save(h.e.state!, "legacy-snapshot");

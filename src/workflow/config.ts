@@ -9,14 +9,22 @@ import { readJson, writeFileAtomic } from "../engine/store.ts";
 export interface WorkflowConfig {
 	/** Researcher → critic debate turns (default 2), snapshotted at debate start. */
 	debateTurns: number;
-	/** Scheduled discussion checks by the scout. */
-	discussionCheckHours: number;
+	/** Runnable proposals each round's debate must end with, and experiments the planner orders (default 3). */
+	proposalsPerRound: number;
 	/** Rounds without a better leaderboard score before new research is forced, then before stopping. */
 	noImprovementRounds: number;
 	/** Automatic retries of a step whose agent failed or wrote no valid result. */
 	maxStepRetries: number;
-	/** Extra solve attempts in a round after a failed training or review. */
+	/** Extra solve attempts of an experiment after a failed training or a review asking for a fix (also: rebuilds of a rejected evaluation standard). */
 	maxFixAttempts: number;
+	/** Total hours a training step may wait for busy resources (trainer status blocked) before asking the user. */
+	maxResourceWaitHours: number;
+	/** Minutes between two checks of a submission's score (a code check when there is one, else the submitter). */
+	scoreCheckMinutes: number;
+	/** Hours of waiting for a score before the step asks the user. */
+	scoreCheckMaxHours: number;
+	/** Days before the final deadline when the user is told and asked how to go on (0 = never). */
+	deadlineNoticeDays: number;
 	/** Stop when our rank is 1. */
 	stopAtRank1: boolean;
 	/** Hours before the deadline when the planner switches to choosing final submissions. */
@@ -38,10 +46,14 @@ export const REPORT_EVERY_MAX_SEC = 7 * 24 * 3600;
 
 export const DEFAULT_CONFIG: WorkflowConfig = {
 	debateTurns: 2,
-	discussionCheckHours: 6,
+	proposalsPerRound: 3,
 	noImprovementRounds: 3,
 	maxStepRetries: 2,
 	maxFixAttempts: 2,
+	maxResourceWaitHours: 12,
+	scoreCheckMinutes: 30,
+	scoreCheckMaxHours: 24,
+	deadlineNoticeDays: 5,
 	stopAtRank1: true,
 	finalPhaseHours: 48,
 	defaultCheckEverySec: 900,
@@ -50,15 +62,21 @@ export const DEFAULT_CONFIG: WorkflowConfig = {
 
 const LIMITS: Record<Exclude<keyof WorkflowConfig, "reportEverySec">, [number, number] | "boolean"> = {
 	debateTurns: [1, 6],
-	discussionCheckHours: [0.25, 24 * 7],
+	proposalsPerRound: [1, 10],
 	noImprovementRounds: [1, 50],
 	maxStepRetries: [0, 10],
 	maxFixAttempts: [0, 10],
+	maxResourceWaitHours: [0.25, 24 * 14],
+	scoreCheckMinutes: [5, 720],
+	scoreCheckMaxHours: [1, 168],
+	deadlineNoticeDays: [0, 60],
 	stopAtRank1: "boolean",
 	finalPhaseHours: [0, 24 * 30],
 	defaultCheckEverySec: [30, 24 * 3600],
 	maxCheckErrors: [1, 100],
 };
+
+const INTEGERS: ReadonlySet<string> = new Set(["debateTurns", "proposalsPerRound"]);
 
 /** Defaults overridden by valid values from the file; invalid values are reported and ignored. */
 export function loadConfig(path: string): { config: WorkflowConfig; problems: string[] } {
@@ -67,6 +85,9 @@ export function loadConfig(path: string): { config: WorkflowConfig; problems: st
 	const problems: string[] = [];
 	for (const key of ["agyEnabled", "agyModel"]) {
 		if (key in raw) problems.push(`${key} is ignored: the AGY reviewer was removed; remove this key. Debates use researcher → critic (debateTurns defaults to 2).`);
+	}
+	if ("discussionCheckHours" in raw) {
+		problems.push("discussionCheckHours is ignored (deprecated): the scout reads the discussions once at the start of each round, never on a timer; remove this key.");
 	}
 	if ("reportEverySec" in raw && raw.reportEverySec !== null) {
 		const v = raw.reportEverySec;
@@ -79,8 +100,8 @@ export function loadConfig(path: string): { config: WorkflowConfig; problems: st
 		if (limit === "boolean") {
 			if (typeof value === "boolean") (config as Record<string, unknown>)[key] = value;
 			else problems.push(`${key} must be true or false`);
-		} else if (typeof value === "number" && (key !== "debateTurns" || Number.isInteger(value)) && value >= limit[0] && value <= limit[1]) (config as Record<string, unknown>)[key] = value;
-		else problems.push(`${key} must be a number from ${limit[0]} to ${limit[1]}`);
+		} else if (typeof value === "number" && (!INTEGERS.has(key) || Number.isInteger(value)) && value >= limit[0] && value <= limit[1]) (config as Record<string, unknown>)[key] = value;
+		else problems.push(`${key} must be a${INTEGERS.has(key) ? " whole" : ""} number from ${limit[0]} to ${limit[1]}`);
 	}
 	return { config, problems };
 }

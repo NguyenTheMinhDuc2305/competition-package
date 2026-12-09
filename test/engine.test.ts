@@ -17,9 +17,15 @@ const STALE_ERROR = "This extension ctx is stale after session replacement or re
 const POOL_ERROR =
 	'the agent failed: quota exceeded or unavailable on every account of pool "anthropic" (anthropic-account-2: rate_limit (429), usable again in 7m17s; anthropic: rate_limit (429), usable again in 1h27m). Last error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}';
 
-/** A project, a fake clock, fake commands and fake agents that answer by step kind. */
-function harness(scripts: Partial<Record<string, Script>>, exec: ExecRunner = async () => ({ code: 0, stdout: "", stderr: "" })) {
+/**
+ * A project, a fake clock, fake commands and fake agents that answer by step kind. One experiment
+ * per round here (proposalsPerRound 1), so each test follows a single chain; rounds of several
+ * experiments are in round-loop.test.ts.
+ */
+function harness(scripts: Partial<Record<string, Script>>, exec: ExecRunner = async () => ({ code: 0, stdout: "", stderr: "" }), config: Record<string, unknown> = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "competition-engine-"));
+	mkdirSync(join(dir, ".pi", "competition"), { recursive: true });
+	writeFileSync(join(dir, ".pi", "competition", "workflow.json"), JSON.stringify({ proposalsPerRound: 1, ...config }));
 	let now = new Date("2026-12-01T00:00:00Z").getTime();
 	const tasks: { agent: string; key: string; task: string }[] = [];
 	let engine!: Engine;
@@ -74,22 +80,25 @@ function harness(scripts: Partial<Record<string, Script>>, exec: ExecRunner = as
 const SCOUT = { summary: "read", dataReady: true, metricName: "AUC", metricDirection: "max", codeCompetition: false, deadline: "2027-02-01T00:00:00Z", dailySubmissionLimit: 5 };
 const happy: Partial<Record<string, Script>> = {
 	scout: () => SCOUT,
+	validation: () => ({ summary: "5-fold split and scorer", status: "ready", scheme: "5-fold stratified, seed 42", command: "python eval.py", metricsPath: "metrics.json", baseline: { cv: 0.7 }, commit: "val123" }),
+	"validation-review": () => ({ summary: "sound", verdict: "pass" }),
+	discussions: () => ({ summary: "nothing new", important: false }),
 	research: () => ({ summary: "ideas", proposals: ["proposal01"] }),
 	critic: () => ({ summary: "verdicts", verdicts: [{ proposal: "proposal01", verdict: "accepted" }], consensus: true }),
-	plan: () => ({ summary: "run p01", action: "run", proposal: "proposal01", location: "kaggle", reason: "best idea" }),
+	plan: () => ({ summary: "run p01", action: "run", experiments: [{ proposal: "proposal01", location: "kaggle" }], reason: "best idea" }),
 	solve: () => ({ summary: "implemented", commit: "abc123" }),
 	train: () => ({ summary: "launched", status: "launched", location: "kaggle", check: { kind: "kaggle-kernel", slug: "me/r1" }, checkEverySec: 600, remoteResources: ["dataset me/creds-r1", "kernel me/r1"] }),
 	collect: () => ({ summary: "downloaded", status: "ok", localPath: ".pi/competition/runs/r1", cv: 0.81, cleanup: { done: true, remaining: [] }, usage: { location: "kaggle", gpuHours: 2 } }),
-	review: () => ({ summary: "sound", verdict: "pass" }),
-	submit: () => ({ summary: "submitted", status: "submitted", check: { kind: "kaggle-submission", competition: "comp", key: "comp-r1-a1" } }),
+	review: () => ({ summary: "sound", verdict: "pass", cv: 0.81, cvReliability: "unknown", recommendation: "submit" }),
+	submit: () => ({ summary: "submitted", status: "submitted", check: { kind: "kaggle-submission", competition: "comp", key: "comp-r1-e1-a1" } }),
 	report: () => ({ summary: "scored", status: "scored", lb: 0.8, rank: 3, top1: 0.83 }),
 };
 
-async function runUntil(h: ReturnType<typeof harness>, done: () => boolean, max = 60) {
+async function runUntil(h: ReturnType<typeof harness>, done: () => boolean, max = 200) {
 	for (let n = 0; n < max && !done(); n++) if (!(await h.engine.runOne())) return;
 }
 
-async function runUntilIdle(h: ReturnType<typeof harness>, max = 40) {
+async function runUntilIdle(h: ReturnType<typeof harness>, max = 200) {
 	for (let n = 0; n < max; n++) if (!(await h.engine.runOne())) return;
 	throw new Error("did not settle");
 }
@@ -98,42 +107,49 @@ test("a whole round: debate, plan, train on Kaggle (checker), collect, review, s
 	let kernel = "running";
 	const exec: ExecRunner = async (cmd, args) => {
 		if (isKaggle(cmd) && args[0] === "kernels") return { code: 0, stdout: `me/r1 has status "${kernel}"`, stderr: "" };
-		if (isKaggle(cmd) && args[0] === "competitions") return { code: 0, stdout: "fileName,date,description,status,publicScore,privateScore\nsub.csv,2026-12-01,comp-r1-a1,complete,0.8,\n", stderr: "" };
+		if (isKaggle(cmd) && args[0] === "competitions") return { code: 0, stdout: "fileName,date,description,status,publicScore,privateScore\nsub.csv,2026-12-01,comp-r1-e1-a1,complete,0.8,\n", stderr: "" };
 		return { code: 1, stdout: "", stderr: "unexpected" };
 	};
 	const h = harness(happy, exec);
 	try {
 		await h.engine.start({ name: "Comp", url: "https://www.kaggle.com/competitions/comp", platform: "kaggle", slug: "comp", adopt: false });
 		await runUntilIdle(h);
-		assert.deepEqual(h.keys(), ["r0.scout:done", "r0.research.t1:done", "r0.critic.t1:done", "r0.research.t2:done", "r0.critic.t2:done", "r1.plan:done", "r1.solve:done", "r1.train:sleeping"]);
+		assert.deepEqual(h.keys(), ["r0.scout:done", "r0.validation:done", "r0.validation-review:done", "r1.research.t1:done", "r1.critic.t1:done", "r1.research.t2:done", "r1.critic.t2:done", "r1.plan:done", "r1.e1.solve:done", "r1.e1.train:sleeping"]);
+		assert.deepEqual(JSON.parse(readFileSync(join(h.dir, ".pi", "competition", "evaluation.json"), "utf8")).command, "python eval.py", "the verified evaluation standard is recorded");
+		assert.equal(h.engine.step("r1.discussions"), undefined, "the scout has just read the forum: no discussions step in the first round");
 		assert.equal(h.engine.state!.competition.metricDirection, "max", "the scout's facts are recorded");
 		assert.equal(h.engine.state!.competition.deadline, "2027-02-01T00:00:00Z");
 		assert.match(h.tasks[0]!.task, /\*\*Goal: rank 1 on the final \(private\) leaderboard\.\*\*/);
-		assert.ok(h.logs.includes("competition: ✓ r0.scout (scout) done after 0s: read — next: r0.research.t1 (researcher)"), "the end of each step is announced, with what comes next");
-		assert.ok(h.logs.some((l) => /^competition: ⏳ r1\.train \(trainer\) after 0s: training on kaggle; next check \d\d:\d\d$/.test(l)), "a launched training says when it is checked");
+		assert.ok(h.logs.includes("competition: ✓ r0.scout (scout) done after 0s: read — next: r0.validation (solver)"), "the end of each step is announced, with what comes next");
+		assert.ok(h.logs.some((l) => /^competition: ⏳ r1\.e1\.train \(trainer\) after 0s: training on kaggle; next check \d\d:\d\d$/.test(l)), "a launched training says when it is checked");
 
 		// Not finished yet: the step keeps sleeping, no agent is called.
 		h.advance(601_000);
 		assert.equal(await h.engine.runOne(), undefined);
-		assert.equal(h.engine.step("r1.train")!.wait!.lastCheck!.outcome, "running");
+		assert.equal(h.engine.step("r1.e1.train")!.wait!.lastCheck!.outcome, "running");
 		assert.ok(
-			h.logs.some((l) => /^competition: ⏳ r1\.train \(trainer\): training on kaggle — still running \(me\/r1 has status "running"\) at \d\d:\d\d; next check \d\d:\d\d$/.test(l)),
+			h.logs.some((l) => /^competition: ⏳ r1\.e1\.train \(trainer\): training on kaggle — still running \(me\/r1 has status "running"\) at \d\d:\d\d; next check \d\d:\d\d$/.test(l)),
 			"every check says what it saw and when the next one is",
 		);
 
 		kernel = "complete";
 		h.advance(601_000);
 		await runUntilIdle(h);
-		assert.deepEqual(h.keys().slice(7), ["r1.train:done", "r1.collect:done", "r1.review:done", "r1.submit:done", "r1.report:sleeping"]);
-		assert.match(h.tasks.find((t) => t.key === "r1.submit")!.task, /Idempotency key for this submission: \*\*comp-r1-a1\*\*/);
+		assert.deepEqual(h.keys().slice(9), ["r1.e1.train:done", "r1.e1.collect:done", "r1.e1.review:done", "r1.e1.submit:done", "r1.e1.report:sleeping"]);
+		assert.equal(h.engine.state!.rounds![0]!.experiments[0]!.status, "scoring");
+		assert.match(h.tasks.find((t) => t.key === "r1.e1.submit")!.task, /Idempotency key for this submission: \*\*comp-r1-e1-a1\*\*/);
 
+		assert.equal(h.engine.step("r1.e1.report")!.wait!.checkEverySec, 1800, "the score is looked for every scoreCheckMinutes (default 30), whatever interval the submitter named");
 		h.advance(301_000);
+		assert.equal(await h.engine.runOne(), undefined, "not before the interval is over");
+		h.advance(1_500_000);
 		await h.engine.runOne();
-		assert.match(h.tasks.find((t) => t.key === "r1.report")!.task, /Its public score is already known: 0\.8/, "the checker's score is handed to the agent");
-		assert.equal(h.last().key, "r2.plan");
+		assert.match(h.tasks.find((t) => t.key === "r1.e1.report")!.task, /Its public score is already known: 0\.8/, "the checker's score is handed to the agent");
+		assert.equal(h.last().key, "r2.discussions", "the next round starts with the scout's one discussions check");
 		assert.equal(h.last().status, "pending");
 		assert.equal(h.engine.state!.round, 2);
 		assert.deepEqual(h.engine.state!.best, { lb: 0.8, round: 1 });
+		assert.deepEqual(h.engine.state!.rounds![0]!.experiments, [{ exp: 1, proposal: "proposal01", location: "kaggle", status: "scored", attempts: 1, cv: 0.81, lb: 0.8, rank: 3, top1: 0.83, note: "recommendation submit; CV reliability unknown: sound" }]);
 
 		const progress = readFileSync(join(h.dir, "docs", "Progress.md"), "utf8");
 		assert.match(progress, /Latest: LB \*\*0\.8\*\*, rank \*\*3\*\*, rank-1 score 0\.83 \(gap 0\.03\)/);
@@ -142,7 +158,7 @@ test("a whole round: debate, plan, train on Kaggle (checker), collect, review, s
 		const usage = JSON.parse(readFileSync(join(h.dir, ".pi", "competition", "usage.json"), "utf8"));
 		assert.equal(usage[0].gpuHours, 2);
 		const journal = readFileSync(join(h.dir, ".pi", "competition", "journal.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-		assert.ok(journal.some((e) => e.event === "running" && e.step === "r1.train") && journal.some((e) => e.event === "done" && e.step === "r1.review"));
+		assert.ok(journal.some((e) => e.event === "running" && e.step === "r1.e1.train") && journal.some((e) => e.event === "done" && e.step === "r1.e1.review"));
 	} finally {
 		h.cleanup();
 	}
@@ -163,13 +179,13 @@ test("crash recovery: a running step with a valid result is accepted without the
 		assert.equal(e.step("r0.scout")!.status, "done");
 		assert.equal(h.tasks.length, 0, "no agent was called for the recovered step");
 
-		// The researcher was running when Pi died, without a result.
-		e.step("r0.research.t1")!.status = "running";
+		// The solver (building the evaluation standard) was running when Pi died, without a result.
+		e.step("r0.validation")!.status = "running";
 		e.store.save(e.state!, "running");
 		const e2 = h.reopen(6161);
 		await e2.runOne();
 		assert.match(h.tasks.at(-1)!.task, /This step was interrupted before/);
-		assert.equal(e2.step("r0.research.t1")!.status, "done");
+		assert.equal(e2.step("r0.validation")!.status, "done");
 	} finally {
 		h.cleanup();
 	}
@@ -236,21 +252,21 @@ for (const first of ["throw", "nothing", "busy"] as const) {
 		const h = harness({ ...happy, train: () => answers.shift() ?? launched }, async () => ({ code: 0, stdout: 'me/r1 has status "running"', stderr: "" }));
 		try {
 			await h.engine.start({ name: "Comp", platform: "other", adopt: false });
-			await runUntil(h, () => h.engine.step("r1.train")?.status === "sleeping");
-			const train = h.engine.step("r1.train")!;
+			await runUntil(h, () => h.engine.step("r1.e1.train")?.status === "sleeping");
+			const train = h.engine.step("r1.e1.train")!;
 			assert.equal(train.wait!.check.kind, "time", "waiting to run its agent again");
 			assert.equal(train.result, undefined);
 			// The wait is over: the trainer runs again. Before the fix the step was marked done here
 			// ("training finished") and a collect step started for a training that never launched.
 			h.advance(121_000);
 			const ran = await h.engine.runOne();
-			assert.equal(ran?.key, "r1.train", "the trainer runs again");
-			assert.equal(h.engine.step("r1.collect"), undefined, "nothing to collect yet");
-			assert.ok(!h.logs.some((l) => /training (finished|FAILED) (r1.train)/.test(l)));
-			const again = h.engine.step("r1.train")!;
+			assert.equal(ran?.key, "r1.e1.train", "the trainer runs again");
+			assert.equal(h.engine.step("r1.e1.collect"), undefined, "nothing to collect yet");
+			assert.ok(!h.logs.some((l) => /training (finished|FAILED) (r1.e1.train)/.test(l)));
+			const again = h.engine.step("r1.e1.train")!;
 			assert.equal(again.status, "sleeping");
 			assert.equal(again.wait!.check.kind, "kaggle-kernel", "now it waits for the launched job");
-			assert.equal(h.tasks.filter((t) => t.key === "r1.train").length, 2);
+			assert.equal(h.tasks.filter((t) => t.key === "r1.e1.train").length, 2);
 		} finally {
 			h.cleanup();
 		}
@@ -264,40 +280,40 @@ test("repair: a training recorded as finished without ever being launched runs a
 	/** What the bug left behind: the train step done without a result, and a collect step for it. */
 	const corrupt = (collect: Record<string, unknown>) => {
 		const s = JSON.parse(readFileSync(statePath, "utf8"));
-		const train = s.steps.find((x: Step) => x.key === "r1.train");
+		const train = s.steps.find((x: Step) => x.key === "r1.e1.train");
 		Object.assign(train, { status: "done", retries: 1, error: "the agent failed: This extension ctx is stale", endedAt: "2026-12-01T00:10:00.000Z" });
 		delete train.result;
 		delete train.wait;
 		s.steps = s.steps.filter((x: Step) => x.kind !== "collect");
-		s.steps.push({ key: "r1.collect", kind: "collect", agent: "trainer", round: 1, input: { proposal: "proposal01", location: "kaggle", planKey: "r1.plan", attempt: 1, trainKey: "r1.train", trainingFailed: false }, createdAt: "2026-12-01T00:10:00.000Z", retries: 3, ...collect });
+		s.steps.push({ key: "r1.e1.collect", kind: "collect", agent: "trainer", round: 1, input: { proposal: "proposal01", location: "kaggle", planKey: "r1.plan", attempt: 1, exp: 1, evalMode: "ready", trainKey: "r1.e1.train", trainingFailed: false }, createdAt: "2026-12-01T00:10:00.000Z", retries: 3, ...collect });
 		writeFileSync(statePath, JSON.stringify(s));
 	};
 	try {
 		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
-		await runUntil(h, () => h.engine.step("r1.train")?.status === "sleeping");
+		await runUntil(h, () => h.engine.step("r1.e1.train")?.status === "sleeping");
 		corrupt({ status: "waiting_user", userAction: "failed 3 times: the agent failed: This extension ctx is stale" });
 		let e = h.reopen();
 		const ran = await e.runOne();
-		assert.equal(ran?.key, "r1.train", "the training step runs again");
-		assert.equal(e.step("r1.collect"), undefined, "the collect step for a training that never ran is dropped");
-		assert.equal(e.step("r1.train")!.status, "sleeping");
-		assert.equal(e.step("r1.train")!.wait!.check.kind, "kaggle-kernel");
-		assert.equal(e.step("r1.train")!.retries, 0);
-		assert.ok(h.logs.some((l) => /r1.train was recorded as finished although no training had been launched.*r1.collect was dropped/.test(l)));
+		assert.equal(ran?.key, "r1.e1.train", "the training step runs again");
+		assert.equal(e.step("r1.e1.collect"), undefined, "the collect step for a training that never ran is dropped");
+		assert.equal(e.step("r1.e1.train")!.status, "sleeping");
+		assert.equal(e.step("r1.e1.train")!.wait!.check.kind, "kaggle-kernel");
+		assert.equal(e.step("r1.e1.train")!.retries, 0);
+		assert.ok(h.logs.some((l) => /r1.e1.train was recorded as finished although no training had been launched.*r1.e1.collect was dropped/.test(l)));
 		assert.ok(readFileSync(join(h.dir, ".pi", "competition", "journal.jsonl"), "utf8").includes('"repair-unlaunched-training"'));
 
 		// The user ran the training (Colab, /run done): no result either, but that is not the bug.
-		corrupt({ status: "pending", retries: 0, input: { proposal: "proposal01", location: "colab", planKey: "r1.plan", attempt: 1, trainKey: "r1.train", trainingFailed: false, userRan: true } });
+		corrupt({ status: "pending", retries: 0, input: { proposal: "proposal01", location: "colab", planKey: "r1.plan", attempt: 1, exp: 1, evalMode: "ready", trainKey: "r1.e1.train", trainingFailed: false, userRan: true } });
 		e = h.reopen();
 		await e.tick();
-		assert.equal(e.step("r1.train")!.status, "done");
-		assert.equal(e.step("r1.collect")!.status, "pending");
+		assert.equal(e.step("r1.e1.train")!.status, "done");
+		assert.equal(e.step("r1.e1.collect")!.status, "pending");
 		// A collect step that already finished is history: left alone too.
 		corrupt({ status: "done", retries: 0, result: { summary: "collected", status: "ok", localPath: "x", cleanup: { done: true, remaining: [] } } });
 		e = h.reopen();
 		await e.tick();
-		assert.equal(e.step("r1.train")!.status, "done");
-		assert.equal(e.step("r1.collect")!.status, "done");
+		assert.equal(e.step("r1.e1.train")!.status, "done");
+		assert.equal(e.step("r1.e1.collect")!.status, "done");
 	} finally {
 		h.cleanup();
 	}
@@ -377,12 +393,12 @@ test("a step parked by an earlier version because the pool was at its limit runs
 		assert.ok(h.logs.some((l) => /r0\.scout was waiting for you only because its model's accounts were at their limit/.test(l)));
 		// A step parked for any other reason stays with the user.
 		const t = JSON.parse(readFileSync(statePath, "utf8"));
-		const research = t.steps.find((x: Step) => x.key === "r0.research.t1");
-		Object.assign(research, { status: "waiting_user", retries: 3, error: "the agent failed: model error", userAction: "failed 3 times: the agent failed: model error. Fix the cause, then /run retry r0.research.t1" });
+		const next = t.steps.find((x: Step) => x.key === "r0.validation");
+		Object.assign(next, { status: "waiting_user", retries: 3, error: "the agent failed: model error", userAction: "failed 3 times: the agent failed: model error. Fix the cause, then /run retry r0.validation" });
 		writeFileSync(statePath, JSON.stringify(t));
 		const f = h.reopen();
 		await f.tick();
-		assert.equal(f.step("r0.research.t1")!.status, "waiting_user");
+		assert.equal(f.step("r0.validation")!.status, "waiting_user");
 	} finally {
 		h.cleanup();
 	}
@@ -437,18 +453,18 @@ async function toTrain(h: ReturnType<typeof harness>) {
 test("Colab: the trainer prepares the notebook, the workflow waits for the user, /run done continues", async () => {
 	const h = harness({
 		...happy,
-		plan: () => ({ summary: "colab", action: "run", proposal: "proposal01", location: "colab", reason: "needs A100 80GB" }),
-		train: () => ({ summary: "notebook ready", status: "needs_user", location: "colab", message: "Fill the placeholders in colab/r1.ipynb, run it, put the zip in .pi/competition/runs/r1/" }),
+		plan: () => ({ summary: "colab", action: "run", proposal: "proposal01", location: "colab", reason: "needs A100 80GB" }), // the older single form is still one experiment
+		train: () => ({ summary: "notebook ready", status: "needs_user", location: "colab", message: "Fill the placeholders in colab/r1.ipynb, run it, put the zip in .pi/competition/runs/r1/e1/" }),
 	});
 	try {
 		await toTrain(h);
-		const train = h.engine.step("r1.train")!;
+		const train = h.engine.step("r1.e1.train")!;
 		assert.equal(train.status, "waiting_user");
-		assert.match(train.userAction!, /Fill the placeholders.*\/run done r1\.train/);
-		assert.match(h.tasks.find((t) => t.key === "r1.train")!.task, /Colab: do NOT run it/);
-		h.engine.userDone("r1.train");
+		assert.match(train.userAction!, /Fill the placeholders.*\/run done r1\.e1\.train/);
+		assert.match(h.tasks.find((t) => t.key === "r1.e1.train")!.task, /Colab: do NOT run it/);
+		h.engine.userDone("r1.e1.train");
 		await h.engine.runOne();
-		assert.equal(h.engine.step("r1.collect")!.status, "done");
+		assert.equal(h.engine.step("r1.e1.collect")!.status, "done");
 	} finally {
 		h.cleanup();
 	}
@@ -464,13 +480,13 @@ test("cleanup is mandatory: what collect left is cleaned by its own step; if tha
 	});
 	try {
 		await toTrain(h);
-		assert.equal(h.engine.step("r1.cleanup")!.status, "waiting_user");
-		assert.match(h.engine.step("r1.cleanup")!.userAction!, /ssh:\/runs\/r1-x/);
-		assert.equal(h.engine.step("r1.review"), undefined, "nothing continues before cleanup");
-		assert.match(h.engine.status(), /Not cleaned up yet: r1\.cleanup/);
-		h.engine.userDone("r1.cleanup");
+		assert.equal(h.engine.step("r1.e1.cleanup")!.status, "waiting_user");
+		assert.match(h.engine.step("r1.e1.cleanup")!.userAction!, /ssh:\/runs\/r1-x/);
+		assert.equal(h.engine.step("r1.e1.review"), undefined, "nothing continues before cleanup");
+		assert.match(h.engine.status(), /Not cleaned up yet: r1\.e1\.cleanup/);
+		h.engine.userDone("r1.e1.cleanup");
 		await h.engine.runOne();
-		assert.equal(h.engine.step("r1.review")!.status, "done");
+		assert.equal(h.engine.step("r1.e1.review")!.status, "done");
 	} finally {
 		h.cleanup();
 	}
@@ -480,10 +496,10 @@ test("a failed download is never cleaned up: the user is asked", async () => {
 	const h = harness({ ...happy, train: () => ({ summary: "done", status: "completed", location: "kaggle" }), collect: () => ({ summary: "network down", status: "failed", localPath: "x", cleanup: { done: false, remaining: ["kernel"] } }) });
 	try {
 		await toTrain(h);
-		const c = h.engine.step("r1.collect")!;
+		const c = h.engine.step("r1.e1.collect")!;
 		assert.equal(c.status, "waiting_user");
 		assert.match(c.userAction!, /collection not verified .*do not clean up remote resources/);
-		assert.equal(h.engine.step("r1.cleanup"), undefined);
+		assert.equal(h.engine.step("r1.e1.cleanup"), undefined);
 	} finally {
 		h.cleanup();
 	}
@@ -506,17 +522,17 @@ test("failed training: cleaned-up legacy collection must be reverified; /run don
 		writeFileSync(join(dir, "run.log"), "G1 failed; no later stages ran");
 		h.advance(601_000);
 		await h.engine.runOne();
-		assert.equal(h.engine.step("r1.collect")!.status, "waiting_user");
-		assert.match(h.engine.step("r1.collect")!.userAction!, /already cleaned up/);
-		assert.equal(h.engine.step("r1.solve.2"), undefined, "cleanup and local files alone do not attest completeness");
+		assert.equal(h.engine.step("r1.e1.collect")!.status, "waiting_user");
+		assert.match(h.engine.step("r1.e1.collect")!.userAction!, /already cleaned up/);
+		assert.equal(h.engine.step("r1.e1.solve.2"), undefined, "cleanup and local files alone do not attest completeness");
 		verified = true;
-		h.engine.userDone("r1.collect");
+		h.engine.userDone("r1.e1.collect");
 		await h.engine.runOne();
-		assert.equal(h.engine.step("r1.collect")!.status, "done");
-		assert.equal(h.engine.step("r1.collect")!.result!.status, "ok");
-		assert.match(String(h.engine.step("r1.solve.2")!.input.fix), /training failed: G1/);
-		assert.equal(h.tasks.filter((t) => t.key === "r1.train").length, 1, "collection recovery never relaunches training");
-		assert.equal(h.engine.step("r1.review"), undefined);
+		assert.equal(h.engine.step("r1.e1.collect")!.status, "done");
+		assert.equal(h.engine.step("r1.e1.collect")!.result!.status, "ok");
+		assert.match(String(h.engine.step("r1.e1.solve.2")!.input.fix), /training failed: G1/);
+		assert.equal(h.tasks.filter((t) => t.key === "r1.e1.train").length, 1, "collection recovery never relaunches training");
+		assert.equal(h.engine.step("r1.e1.review"), undefined);
 	} finally { h.cleanup(); }
 });
 
@@ -524,9 +540,9 @@ test("failed training with successful collection needs no compatibility fallback
 	const h = harness({ ...happy, train: () => ({ summary: "gate failed", status: "failed", location: "ssh" }) });
 	try {
 		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
-		await runUntil(h, () => h.engine.step("r1.solve.2") !== undefined);
-		assert.equal(h.engine.step("r1.collect")!.status, "done");
-		assert.match(String(h.engine.step("r1.solve.2")!.input.fix), /training failed/);
+		await runUntil(h, () => h.engine.step("r1.e1.solve.2") !== undefined);
+		assert.equal(h.engine.step("r1.e1.collect")!.status, "done");
+		assert.match(String(h.engine.step("r1.e1.solve.2")!.input.fix), /training failed/);
 	} finally { h.cleanup(); }
 });
 
@@ -547,22 +563,22 @@ test("Zindi submission uses browser/API autonomously; an access blocker resumes 
 	});
 	try {
 		await h.engine.start({ name: "Zindi", slug: "zindi", platform: "zindi", adopt: false });
-		await runUntil(h, () => h.engine.step("r1.submit")?.status === "waiting_user");
-		const key = h.engine.step("r1.submit")!.input.key;
-		assert.match(h.engine.step("r1.submit")!.userAction!, /submission access blocked: Log into Zindi/);
+		await runUntil(h, () => h.engine.step("r1.e1.submit")?.status === "waiting_user");
+		const key = h.engine.step("r1.e1.submit")!.input.key;
+		assert.match(h.engine.step("r1.e1.submit")!.userAction!, /submission access blocked: Log into Zindi/);
 		assert.equal(h.engine.state!.round, 1);
-		assert.equal(h.engine.step("r2.plan"), undefined);
+		assert.equal(h.engine.step("r2.discussions"), undefined, "the round does not move on while the submission needs the user");
 		assert.ok(h.engine.state!.protected.includes("existing-artifact"));
-		const reviewKey = h.engine.step("r1.submit")!.input.reviewKey;
+		const reviewKey = h.engine.step("r1.e1.submit")!.input.reviewKey;
 		h.reopen();
-		assert.equal(h.engine.step("r1.submit")!.status, "waiting_user", "access blocker survives restart");
-		assert.equal(h.engine.step("r1.submit")!.input.reviewKey, reviewKey);
+		assert.equal(h.engine.step("r1.e1.submit")!.status, "waiting_user", "access blocker survives restart");
+		assert.equal(h.engine.step("r1.e1.submit")!.input.reviewKey, reviewKey);
 		assert.equal(h.engine.step(String(reviewKey))!.result!.verdict, "pass");
 		blocked = false;
-		h.engine.userDone("r1.submit");
+		h.engine.userDone("r1.e1.submit");
 		await h.engine.runOne();
-		assert.equal(h.engine.step("r1.submit")!.input.key, key, "same idempotency key after access restored");
-		assert.equal(h.engine.step("r1.submit")!.status, "done");
+		assert.equal(h.engine.step("r1.e1.submit")!.input.key, key, "same idempotency key after access restored");
+		assert.equal(h.engine.step("r1.e1.submit")!.status, "done");
 		assert.equal(h.engine.state!.best!.lb, 0.9);
 	} finally { h.cleanup(); }
 });
@@ -575,30 +591,31 @@ test("/run skip: only a waiting, reviewed submission; no submitter run, no uploa
 	});
 	try {
 		await h.engine.start({ name: "Zindi", platform: "zindi", adopt: false });
-		await runUntil(h, () => h.engine.step("r1.submit")?.status === "waiting_user");
+		await runUntil(h, () => h.engine.step("r1.e1.submit")?.status === "waiting_user");
 		const before = h.tasks.length;
 		assert.equal(calls, 1);
-		assert.throws(() => h.engine.skipSubmission("r1.submit", "  "), /give a reason/);
-		assert.throws(() => h.engine.skipSubmission("r1.review", "duplicate"), /only a waiting submission/);
-		assert.throws(() => h.engine.skipSubmission("r1.submit", "x".repeat(1001)), /at most 1000/);
+		assert.throws(() => h.engine.skipSubmission("r1.e1.submit", "  "), /give a reason/);
+		assert.throws(() => h.engine.skipSubmission("r1.e1.review", "duplicate"), /only a waiting submission/);
+		assert.throws(() => h.engine.skipSubmission("r1.e1.submit", "x".repeat(1001)), /at most 1000/);
 		assert.equal(h.engine.state!.round, 1);
-		const out = h.engine.skipSubmission("r1.submit", "Exact duplicate of scored entry; conserve today's quota");
+		const out = h.engine.skipSubmission("r1.e1.submit", "Exact duplicate of scored entry; conserve today's quota");
 		assert.match(out, /no upload/);
 		assert.equal(h.tasks.length, before, "skip never runs an agent");
-		assert.equal(h.engine.step("r1.submit")!.status, "done");
-		assert.equal(h.engine.step("r1.submit")!.result!.status, "skipped");
-		assert.equal(h.engine.step("r1.submit")!.result!.source, "user");
-		assert.equal(h.engine.step("r1.report"), undefined);
+		assert.equal(h.engine.step("r1.e1.submit")!.status, "done");
+		assert.equal(h.engine.step("r1.e1.submit")!.result!.status, "skipped");
+		assert.equal(h.engine.step("r1.e1.submit")!.result!.source, "user");
+		assert.equal(h.engine.step("r1.e1.report"), undefined);
 		assert.equal(h.engine.state!.best, undefined, "no score invented");
 		assert.equal(h.engine.state!.round, 2);
 		assert.equal(h.engine.state!.noImprovement, 1);
-		assert.equal(h.engine.step("r2.plan")!.status, "pending");
-		assert.equal(existsSync(join(h.dir, ".pi", "competition", "results", "r1.submit.json")), false, "old agent result cannot be recovered");
+		assert.equal(h.engine.step("r2.discussions")!.status, "pending");
+		assert.deepEqual(h.engine.state!.rounds![0]!.experiments.map((e) => [e.status, e.reason]), [["skipped", "submission skipped: Exact duplicate of scored entry; conserve today's quota"]]);
+		assert.equal(existsSync(join(h.dir, ".pi", "competition", "results", "r1.e1.submit.json")), false, "old agent result cannot be recovered");
 		assert.match(readFileSync(join(h.dir, ".pi", "competition", "journal.jsonl"), "utf8"), /"event":"user-skip-submission".*"reason":"Exact duplicate of scored entry/);
 		h.reopen();
-		assert.equal(h.engine.step("r1.submit")!.result!.status, "skipped");
+		assert.equal(h.engine.step("r1.e1.submit")!.result!.status, "skipped");
 		assert.equal(h.engine.state!.round, 2);
-		assert.throws(() => h.engine.skipSubmission("r1.submit", "again"), /only a waiting submission/);
+		assert.throws(() => h.engine.skipSubmission("r1.e1.submit", "again"), /only a waiting submission/);
 		assert.equal(h.engine.state!.round, 2, "no duplicate round advancement");
 	} finally { h.cleanup(); }
 });
@@ -607,16 +624,16 @@ test("/run skip rejects a waiting submission whose review no longer passes, and 
 	const h = harness({ ...happy, train: () => ({ summary: "done", status: "completed", location: "ssh" }), submit: () => ({ summary: "blocked", status: "needs_user", message: "Sign in" }) });
 	try {
 		await h.engine.start({ name: "Zindi", platform: "zindi", adopt: false });
-		await runUntil(h, () => h.engine.step("r1.submit")?.status === "waiting_user");
-		const review = h.engine.step(String(h.engine.step("r1.submit")!.input.reviewKey))!;
+		await runUntil(h, () => h.engine.step("r1.e1.submit")?.status === "waiting_user");
+		const review = h.engine.step(String(h.engine.step("r1.e1.submit")!.input.reviewKey))!;
 		review.result = { ...review.result, verdict: "fail" };
 		h.engine.store.save(h.engine.state!, "test-invalid-review");
-		assert.throws(() => h.engine.skipSubmission("r1.submit", "duplicate"), /no passing review/);
+		assert.throws(() => h.engine.skipSubmission("r1.e1.submit", "duplicate"), /no passing review/);
 		assert.equal(h.engine.state!.round, 1);
 		review.result = { ...review.result, verdict: "pass" };
 		h.engine.store.save(h.engine.state!, "test-restored-review");
 		h.engine.stop();
-		assert.throws(() => h.engine.skipSubmission("r1.submit", "duplicate"), /workflow is stopped/);
+		assert.throws(() => h.engine.skipSubmission("r1.e1.submit", "duplicate"), /workflow is stopped/);
 	} finally { h.cleanup(); }
 });
 
@@ -624,14 +641,14 @@ test("/run skip cannot overwrite a submission finished by a different Pi window 
 	const h = harness({ ...happy, train: () => ({ summary: "done", status: "completed", location: "ssh" }), submit: () => ({ summary: "blocked", status: "needs_user", message: "Sign in" }) });
 	try {
 		await h.engine.start({ name: "Zindi", platform: "zindi", adopt: false });
-		await runUntil(h, () => h.engine.step("r1.submit")?.status === "waiting_user");
+		await runUntil(h, () => h.engine.step("r1.e1.submit")?.status === "waiting_user");
 		const other = new Engine({ projectDir: h.dir, runAgent: async () => ({ status: "done", output: "" }), exec: async () => ({ code: 0, stdout: "", stderr: "" }), now: () => new Date(h.now()), pid: 999, isAlive: () => true });
-		assert.equal(other.step("r1.submit")!.status, "waiting_user", "the other window has a stale snapshot");
-		h.engine.skipSubmission("r1.submit", "duplicate");
+		assert.equal(other.step("r1.e1.submit")!.status, "waiting_user", "the other window has a stale snapshot");
+		h.engine.skipSubmission("r1.e1.submit", "duplicate");
 		h.engine.store.release(); // The first Pi window exits; the second can acquire its lock.
-		assert.throws(() => other.skipSubmission("r1.submit", "do it again"), /only a waiting submission/);
+		assert.throws(() => other.skipSubmission("r1.e1.submit", "do it again"), /only a waiting submission/);
 		assert.equal(other.state!.round, 2);
-		assert.equal(other.step("r1.submit")!.result!.status, "skipped");
+		assert.equal(other.step("r1.e1.submit")!.result!.status, "skipped");
 		assert.equal(JSON.parse(readFileSync(join(h.dir, ".pi", "competition", "state.json"), "utf8")).round, 2);
 	} finally { h.cleanup(); }
 });
@@ -648,21 +665,25 @@ for (const codeCompetition of [false, true]) test(`Kaggle submission instruction
 	});
 	try {
 		await h.engine.start({ name: "Kaggle", platform: "kaggle", adopt: false });
-		await runUntil(h, () => h.engine.step("r1.submit")?.status === "done");
-		assert.equal(h.engine.step("r1.submit")!.status, "done");
+		await runUntil(h, () => h.engine.step("r1.e1.submit")?.status === "done");
+		assert.equal(h.engine.step("r1.e1.submit")!.status, "done");
 	} finally { h.cleanup(); }
 });
 
-test("a failed review sends the solver back (bounded), then the round is abandoned and counts as no improvement", async () => {
-	const h = harness({ ...happy, train: () => ({ summary: "done", status: "completed", location: "ssh" }), review: () => ({ summary: "leak", verdict: "fail", issues: ["target leak in fold split"] }) });
+test("a review asking for a fix sends the solver back (bounded), then the experiment is closed and the round counts as no improvement", async () => {
+	const h = harness({ ...happy, train: () => ({ summary: "done", status: "completed", location: "ssh" }), review: () => ({ summary: "leak", verdict: "fix", cvReliability: "unknown", recommendation: "hold", issues: ["target leak in fold split"] }) });
 	try {
 		await h.engine.start({ name: "Comp", platform: "other", adopt: false });
-		await runUntil(h, () => h.engine.step("r2.plan") !== undefined);
+		await runUntil(h, () => h.engine.step("r2.discussions") !== undefined);
 		const solves = h.engine.state!.steps.filter((s: Step) => s.kind === "solve");
-		assert.equal(solves.length, 3, "1 + maxFixAttempts (2)");
-		assert.equal(h.tasks.filter((t) => t.agent === "submitter").length, 0, "autonomy never bypasses a failed review");
-		assert.match(h.tasks.find((t) => t.key === "r1.solve.2")!.task, /fix attempt 2 of this round\. Problem to fix: review failed: leak \(target leak in fold split\)/);
-		assert.equal(h.last().key, "r2.plan");
+		assert.deepEqual(solves.map((s) => s.key), ["r1.e1.solve", "r1.e1.solve.2", "r1.e1.solve.3"], "1 + maxFixAttempts (2)");
+		assert.deepEqual(h.engine.state!.steps.filter((s: Step) => s.kind === "review").map((s) => s.key), ["r1.e1.review", "r1.e1.review.2", "r1.e1.review.3"]);
+		assert.equal(h.tasks.filter((t) => t.agent === "submitter").length, 0, "autonomy never bypasses a review that did not pass");
+		assert.match(h.tasks.find((t) => t.key === "r1.e1.solve.2")!.task, /fix attempt 2 of this experiment\. Problem to fix: review asked for a fix: leak \(target leak in fold split\)/);
+		const e = h.engine.state!.rounds![0]!.experiments[0]!;
+		assert.equal(e.status, "closed");
+		assert.match(e.reason!, /^closed after 3 attempt\(s\): review asked for a fix: leak/);
+		assert.equal(h.last().key, "r2.discussions");
 		assert.equal(h.engine.state!.noImprovement, 1);
 	} finally {
 		h.cleanup();
@@ -679,20 +700,24 @@ test("stops: rank 1 reached; and no improvement even after forced new research",
 		h1.cleanup();
 	}
 
-	const h = harness({ ...happy, train: () => ({ summary: "done", status: "completed", location: "ssh" }), submit: () => ({ summary: "scored", status: "scored", lb: 0.5, rank: 9 }) });
+	const h = harness({ ...happy, train: () => ({ summary: "done", status: "completed", location: "ssh" }), submit: () => ({ summary: "scored", status: "scored", lb: 0.5, rank: 9 }) }, undefined, { noImprovementRounds: 2, debateTurns: 1 });
 	try {
-		mkdirSync(join(h.dir, ".pi", "competition"), { recursive: true });
-		writeFileSync(join(h.dir, ".pi", "competition", "workflow.json"), JSON.stringify({ noImprovementRounds: 2, debateTurns: 1 }));
 		await toTrain(h);
 		const s = h.engine.state!;
 		assert.equal(s.status, "stopped");
-		// round 1 sets the best; rounds 2-3 do not improve → research forced; rounds 4-5 neither → stop
+		// round 1 sets the best; rounds 2-3 do not improve → clearly new research is asked for in round 4;
+		// rounds 4-5 neither → stop
 		assert.match(s.stopReason!, /no improvement for 4 rounds, even after new research/);
 		assert.equal(s.steps.filter((x) => x.kind === "submit").length, 5);
-		const forced = s.steps.find((x) => x.kind === "research" && x.input.forced === true)!;
-		assert.ok(forced, "new research was forced first");
+		assert.deepEqual(s.steps.filter((x) => x.kind === "discussions").map((x) => x.key), ["r2.discussions", "r3.discussions", "r4.discussions", "r5.discussions"], "one discussions check per round, none in the first");
+		const forced = s.steps.filter((x) => x.kind === "research" && x.input.forced === true);
+		assert.deepEqual(forced.map((x) => x.key), ["r4.research.t1"], "new research was forced once");
+		assert.match(h.tasks.find((t) => t.key === "r4.research.t1")!.task, /propose clearly DIFFERENT directions/);
 		const planAfter = s.steps.find((x) => x.kind === "plan" && x.input.forceResearchDone === true)!;
+		assert.equal(planAfter.key, "r4.plan");
 		assert.match(h.tasks.find((t) => t.key === planAfter.key)!.task, /prefer a clearly different direction/);
+		assert.match(h.tasks.find((t) => t.key === "r2.research.t1")!.task, /Round 1:\n\n\| # \| Proposal .*\n\|---.*\n\| e1 \| proposal01 \| kaggle \| scored \| 0\.81 \| 0\.5 \| 9 \|/, "the next round's researcher gets the recorded table of the round's experiments");
+		assert.match(h.tasks.find((t) => t.key === "r2.plan")!.task, /\| e1 \| proposal01 \| kaggle \| scored \|/, "and so does the planner");
 	} finally {
 		h.cleanup();
 	}
@@ -707,54 +732,37 @@ test("daily submission limit: the submit step sleeps until the reset, with the s
 	});
 	try {
 		await toTrain(h);
-		const again = h.engine.step("r1.submit.2")!;
-		assert.equal(again.status, "sleeping");
-		assert.equal(again.wait!.nextCheckAt, "2026-12-02T00:00:00Z");
-		assert.equal(again.input.key, h.engine.step("r1.submit")!.input.key);
+		const waiting = h.engine.step("r1.e1.submit")!;
+		assert.equal(waiting.status, "sleeping", "the same step waits for the reset");
+		assert.equal(Date.parse(waiting.wait!.nextCheckAt), Date.parse("2026-12-02T00:00:00Z"));
+		assert.equal(h.engine.step("r1.e1.submit.2"), undefined);
+		assert.equal(h.engine.state!.rounds![0]!.experiments[0]!.status, "deferred");
+		assert.equal(h.engine.state!.round, 1, "the round stays open until its only experiment is scored");
+		const key = waiting.input.key;
 		h.advance(25 * 3_600_000);
-		await runUntil(h, () => h.engine.step("r1.submit.2")!.status === "done");
-		assert.equal(h.engine.step("r1.submit.2")!.status, "done");
+		await runUntil(h, () => h.engine.step("r1.e1.submit")!.status === "done");
+		assert.equal(h.engine.step("r1.e1.submit")!.input.key, key, "same idempotency key");
+		assert.equal(h.tasks.filter((t) => t.key === "r1.e1.submit").length, 2);
 		assert.equal(h.engine.state!.best?.lb, 0.7);
-	} finally {
-		h.cleanup();
-	}
-});
-
-test("discussions: scheduled after the interval, and at once when an agent wrote a request; handled requests are archived", async () => {
-	const h = harness({ ...happy, plan: () => ({ summary: "wait", action: "wait", until: "2026-12-05T00:00:00Z", reason: "SSH only at night" }), discussions: () => ({ summary: "posted", important: true, handledRequests: ["q-001"] }) });
-	try {
-		await toTrain(h);
-		assert.equal(h.last().status, "sleeping", "the planner's wait is a sleeping plan step");
-		assert.equal(h.engine.step("r1.discussions"), undefined);
-		writeFileSync(join(h.dir, ".pi", "competition", "requests", "q-001.md"), "# May we use external weather data?\n");
-		await h.engine.runOne();
-		const task = h.tasks.find((t) => t.key === "r1.discussions")!.task;
-		assert.match(task, /q-001: May we use external weather data\?/);
-		assert.ok(existsSync(join(h.dir, ".pi", "competition", "requests", "done", "q-001.md")));
-		assert.ok(h.logs.some((l) => /IMPORTANT discussion news/.test(l)));
-		h.advance(6 * 3_600_000 + 1000);
-		await h.engine.runOne();
-		assert.ok(h.engine.step("r1.discussions.2"), "scheduled again after discussionCheckHours");
+		assert.equal(h.engine.state!.round, 2);
 	} finally {
 		h.cleanup();
 	}
 });
 
 test("checker errors are retried, then the user is asked; the deadline stops the run", async () => {
-	const h = harness(happy, async () => ({ code: 1, stdout: "", stderr: "403 Forbidden" }));
+	const h = harness(happy, async () => ({ code: 1, stdout: "", stderr: "403 Forbidden" }), { maxCheckErrors: 1, debateTurns: 1 });
 	try {
-		mkdirSync(join(h.dir, ".pi", "competition"), { recursive: true });
-		writeFileSync(join(h.dir, ".pi", "competition", "workflow.json"), JSON.stringify({ maxCheckErrors: 1, debateTurns: 1 }));
 		await toTrain(h);
 		h.advance(601_000);
 		await h.engine.runOne();
-		const train = h.engine.step("r1.train")!;
+		const train = h.engine.step("r1.e1.train")!;
 		assert.equal(train.status, "sleeping");
 		assert.equal(Date.parse(train.wait!.nextCheckAt) - Date.parse(train.wait!.lastCheck!.at), 120_000, "an inconclusive check is retried after 2 minutes, not the full interval");
 		h.advance(121_000);
 		await h.engine.runOne();
-		assert.equal(h.engine.step("r1.train")!.status, "waiting_user");
-		assert.match(h.engine.step("r1.train")!.userAction!, /could not check .*403 Forbidden/);
+		assert.equal(h.engine.step("r1.e1.train")!.status, "waiting_user");
+		assert.match(h.engine.step("r1.e1.train")!.userAction!, /could not check .*403 Forbidden/);
 		h.advance(90 * 24 * 3_600_000);
 		await h.engine.runOne();
 		assert.equal(h.engine.state!.status, "done");
@@ -781,16 +789,16 @@ test("the key a kernel was pushed with is recorded by name: checks use it, and t
 	try {
 		writeFileSync(join(h.dir, ".env"), "kaggle_training_token1=SECRET-ONE\n");
 		await toTrain(h);
-		assert.match(h.tasks.find((t) => t.key === "r1.train")!.task, /token is the NAME of the variable holding the Kaggle API key you pushed with/);
-		assert.deepEqual(h.engine.step("r1.train")!.wait!.check, { kind: "kaggle-kernel", slug: "me/r1", token: "kaggle_training_token1" });
+		assert.match(h.tasks.find((t) => t.key === "r1.e1.train")!.task, /token is the NAME of the variable holding the Kaggle API key you pushed with/);
+		assert.deepEqual(h.engine.step("r1.e1.train")!.wait!.check, { kind: "kaggle-kernel", slug: "me/r1", token: "kaggle_training_token1" });
 		h.advance(601_000);
 		await h.engine.runOne();
-		assert.equal(h.engine.step("r1.train")!.wait!.lastCheck!.outcome, "running");
+		assert.equal(h.engine.step("r1.e1.train")!.wait!.lastCheck!.outcome, "running");
 		kernel = "KernelWorkerStatus.COMPLETE";
 		h.advance(601_000);
 		await h.engine.runOne();
 		assert.deepEqual(envs, ["SECRET-ONE", "SECRET-ONE"], "every check used the key of that name");
-		const collect = h.tasks.find((t) => t.key === "r1.collect")!;
+		const collect = h.tasks.find((t) => t.key === "r1.e1.collect")!;
 		assert.match(collect.task, /pushed with the Kaggle key named `kaggle_training_token1`.*Download the kernel output and delete the kernel and its datasets with that same key/s);
 		assert.ok(!readFileSync(join(h.dir, ".pi", "competition", "state.json"), "utf8").includes("SECRET-ONE"), "the key itself is never stored");
 		assert.ok(!readFileSync(join(h.dir, ".pi", "competition", "journal.jsonl"), "utf8").includes("SECRET-ONE"));
@@ -807,36 +815,34 @@ test("a Kaggle check without a login asks the user with the fix; /run recheck wi
 		if (isKaggle(command) && !loggedIn) return { code: 1, stdout: "", stderr: "You must authenticate before you can call the Kaggle API.\nFollow the instructions to authenticate at: https://github.com/Kaggle/kaggle-cli/blob/main/docs/README.md#authentication" };
 		return { code: 0, stdout: "KernelWorkerStatus.RUNNING\nrunning\n", stderr: "" };
 	};
-	const h = harness(happy, exec);
+	const h = harness(happy, exec, { maxCheckErrors: 1, debateTurns: 1 });
 	try {
-		mkdirSync(join(h.dir, ".pi", "competition"), { recursive: true });
-		writeFileSync(join(h.dir, ".pi", "competition", "workflow.json"), JSON.stringify({ maxCheckErrors: 1, debateTurns: 1 }));
 		await toTrain(h);
 		h.advance(601_000);
 		await h.engine.runOne();
 		h.advance(121_000);
 		await h.engine.runOne();
-		const train = h.engine.step("r1.train")!;
+		const train = h.engine.step("r1.e1.train")!;
 		assert.equal(train.status, "waiting_user");
-		assert.match(train.userAction!, /no login in Pi's environment.*\/run recheck r1\.train .*kind.*command.*Only when the job has really finished: \/run done r1\.train/s);
-		assert.ok(train.userAction!.includes(`/run recheck r1.train '{"kind":"kaggle-kernel","slug":"me/r1","token":"<NAME of the variable holding that key>"}'`), "the fix by key name is spelled out with the job's own check");
+		assert.match(train.userAction!, /no login in Pi's environment.*\/run recheck r1\.e1\.train .*kind.*command.*Only when the job has really finished: \/run done r1\.e1\.train/s);
+		assert.ok(train.userAction!.includes(`/run recheck r1.e1.train '{"kind":"kaggle-kernel","slug":"me/r1","token":"<NAME of the variable holding that key>"}'`), "the fix by key name is spelled out with the job's own check");
 		const agentCalls = h.tasks.length;
 
 		// Watch it again with the project's own status command.
-		assert.match(h.engine.recheck("r1.train", { kind: "command", command: "python -m tool status" }), /watching again with .*python -m tool status.*first check now/);
+		assert.match(h.engine.recheck("r1.e1.train", { kind: "command", command: "python -m tool status" }), /watching again with .*python -m tool status.*first check now/);
 		await h.engine.tick();
-		const again = h.engine.step("r1.train")!;
+		const again = h.engine.step("r1.e1.train")!;
 		assert.equal(again.status, "sleeping");
 		assert.equal(again.wait!.checkErrors, 0);
 		assert.equal(again.wait!.lastCheck!.outcome, "running");
 		assert.deepEqual(again.wait!.check, { kind: "command", command: "python -m tool status" });
 		assert.equal(h.tasks.length, agentCalls, "no agent ran again");
-		assert.ok(!h.keys().some((k) => k.startsWith("r1.collect")), "training is not treated as finished");
+		assert.ok(!h.keys().some((k) => k.startsWith("r1.e1.collect")), "training is not treated as finished");
 
 		// Or keep the same check once the CLI is logged in.
-		h.engine.recheck("r1.train");
-		assert.equal(h.engine.step("r1.train")!.wait!.check.kind, "command", "recheck without a check keeps the current one");
-		assert.throws(() => h.engine.recheck("r1.review"), /no step|only a waiting step/);
+		h.engine.recheck("r1.e1.train");
+		assert.equal(h.engine.step("r1.e1.train")!.wait!.check.kind, "command", "recheck without a check keeps the current one");
+		assert.throws(() => h.engine.recheck("r1.e1.review"), /no step|only a waiting step/);
 	} finally {
 		h.cleanup();
 	}
@@ -847,39 +853,37 @@ test("/run recheck on a score check that kept failing: watches again with the sa
 	const exec: ExecRunner = async (command, args) => {
 		if (isKaggle(command) && args[0] === "kernels") return { code: 0, stdout: 'me/r1 has status "complete"', stderr: "" };
 		if (isKaggle(command) && !loggedIn) return { code: 1, stdout: "", stderr: "Authentication required to call the Kaggle API." };
-		return { code: 0, stdout: "fileName,date,description,status,publicScore,privateScore\nsub.csv,2026-12-01,comp-r1-a1,pending,,\n", stderr: "" };
+		return { code: 0, stdout: "fileName,date,description,status,publicScore,privateScore\nsub.csv,2026-12-01,comp-r1-e1-a1,pending,,\n", stderr: "" };
 	};
-	const h = harness(happy, exec);
+	const h = harness(happy, exec, { maxCheckErrors: 1, debateTurns: 1 });
 	try {
-		mkdirSync(join(h.dir, ".pi", "competition"), { recursive: true });
-		writeFileSync(join(h.dir, ".pi", "competition", "workflow.json"), JSON.stringify({ maxCheckErrors: 1, debateTurns: 1 }));
 		await h.engine.start({ name: "Comp", url: "https://www.kaggle.com/competitions/comp", platform: "kaggle", slug: "comp", adopt: false });
 		await runUntilIdle(h);
 		h.advance(601_000);
 		await runUntilIdle(h); // training complete → collect → review → submit → the report step waits for the score
-		const before = h.engine.step("r1.report")!;
+		const before = h.engine.step("r1.e1.report")!;
 		assert.equal(before.status, "sleeping");
 		const { check, checkEverySec, reason } = before.wait!;
 		assert.equal(check.kind, "kaggle-submission");
-		for (let n = 0; n < 3 && h.engine.step("r1.report")!.status === "sleeping"; n++) {
-			h.advance(301_000);
+		for (let n = 0; n < 3 && h.engine.step("r1.e1.report")!.status === "sleeping"; n++) {
+			h.advance(1_801_000);
 			await h.engine.runOne();
 		}
-		const parked = h.engine.step("r1.report")!;
+		const parked = h.engine.step("r1.e1.report")!;
 		assert.equal(parked.status, "waiting_user");
-		assert.match(parked.userAction!, /\/run recheck r1\.report/);
+		assert.match(parked.userAction!, /\/run recheck r1\.e1\.report/);
 		const agentCalls = h.tasks.length;
 
 		// The CLI is logged in now: exactly what the message says works, without giving the check again.
 		loggedIn = true;
-		h.engine.recheck("r1.report");
-		const again = h.engine.step("r1.report")!;
+		h.engine.recheck("r1.e1.report");
+		const again = h.engine.step("r1.e1.report")!;
 		assert.equal(again.status, "sleeping");
 		assert.deepEqual(again.wait!.check, check);
 		assert.equal(again.wait!.checkEverySec, checkEverySec);
 		assert.equal(again.wait!.reason, reason);
 		await h.engine.tick();
-		assert.equal(h.engine.step("r1.report")!.wait!.lastCheck!.outcome, "running");
+		assert.equal(h.engine.step("r1.e1.report")!.wait!.lastCheck!.outcome, "running");
 		assert.equal(h.tasks.length, agentCalls, "no agent ran");
 	} finally {
 		h.cleanup();
@@ -893,11 +897,11 @@ test("/run recheck after a job's deadline passed keeps watching instead of stopp
 		await toTrain(h);
 		h.advance(2 * 3_600_000);
 		await h.engine.runOne();
-		assert.equal(h.engine.step("r1.train")!.status, "waiting_user");
-		assert.match(h.engine.step("r1.train")!.userAction!, /still not finished at its deadline/);
-		h.engine.recheck("r1.train");
+		assert.equal(h.engine.step("r1.e1.train")!.status, "waiting_user");
+		assert.match(h.engine.step("r1.e1.train")!.userAction!, /still not finished at its deadline/);
+		h.engine.recheck("r1.e1.train");
 		await h.engine.tick();
-		const train = h.engine.step("r1.train")!;
+		const train = h.engine.step("r1.e1.train")!;
 		assert.equal(train.status, "sleeping", "the user chose to keep waiting");
 		assert.equal(train.wait!.deadline, undefined, "a deadline that has passed is not applied again");
 		assert.equal(train.wait!.lastCheck!.outcome, "running");
@@ -924,15 +928,19 @@ test("one Pi process drives a run: another live process is refused; a dead one i
 test("adopting: facts are collected with code, then adopt-scout → adopt-research → critic → plan", async () => {
 	const exec: ExecRunner = async (cmd) =>
 		cmd === "git" ? { code: 0, stdout: "abc1234 2026-11-01 first model\ndef5678 2026-11-10 lgbm", stderr: "" } : { code: 0, stdout: "fileName,date,description,status,publicScore\na.csv,2026-11-11,v1,complete,0.77\n", stderr: "" };
-	const h = harness({ ...happy, "adopt-scout": () => ({ ...SCOUT, pastSubmissions: 1 }), "adopt-research": () => ({ summary: "rebuilt", proposals: ["proposal01", "proposal02"] }), critic: () => ({ summary: "ok", verdicts: [{ proposal: "proposal01", verdict: "accepted" }, { proposal: "proposal02", verdict: "accepted" }], consensus: true }) }, exec);
+	const h = harness({ ...happy, "adopt-scout": () => ({ ...SCOUT, pastSubmissions: 1 }), "adopt-research": () => ({ summary: "rebuilt", proposals: ["proposal01", "proposal02"] }), critic: () => ({ summary: "ok", verdicts: [{ proposal: "proposal01", verdict: "accepted" }, { proposal: "proposal02", verdict: "accepted" }], consensus: true }) }, exec, { proposalsPerRound: 2 });
 	try {
 		await h.engine.start({ name: "Comp", platform: "kaggle", slug: "comp", adopt: true });
 		const facts = readFileSync(join(h.dir, ".pi", "competition", "adopt-facts.md"), "utf8");
 		assert.match(facts, /def5678 2026-11-10 lgbm/);
 		assert.match(facts, /\| a\.csv \| 2026-11-11 \| v1 \| complete \| 0\.77 \|/);
-		for (let n = 0; n < 4; n++) await h.engine.runOne();
-		assert.deepEqual(h.keys().slice(0, 4), ["r0.adopt-scout:done", "r0.adopt-research:done", "r0.critic.t1:done", "r1.plan:done"]);
+		for (let n = 0; n < 6; n++) await h.engine.runOne();
+		assert.deepEqual(h.keys().slice(0, 6), ["r0.adopt-scout:done", "r0.validation:done", "r0.validation-review:done", "r0.adopt-research:done", "r0.critic.t1:done", "r1.plan:done"]);
 		assert.match(h.tasks[0]!.task, /adopting a running competition — never overwrite or delete the user's files/);
+		assert.match(h.tasks[1]!.task, /validation\/scoring code already in this repository: ADOPT it/, "the evaluation standard adopts existing validation code");
+		assert.match(h.tasks[3]!.task, /List exactly 2: the planner runs them one after another in the first round/);
+		assert.deepEqual(h.engine.step("r1.plan")!.input.candidates, ["proposal01", "proposal02"]);
+		assert.ok(h.logs.some((l) => /r1\.plan: the planner ordered 1 experiment\(s\) instead of 2 \(proposalsPerRound\)/.test(l)), "fewer experiments than asked for is accepted with a warning");
 	} finally {
 		h.cleanup();
 	}
@@ -949,7 +957,7 @@ test("/step after /run stop: the workflow becomes active again for one step, aut
 		assert.equal(h.engine.state!.status, "active");
 		assert.equal(h.engine.state!.autoloop, false);
 		const ran = await h.engine.runOne();
-		assert.equal(ran?.key, "r0.research.t1", "exactly the next step");
+		assert.equal(ran?.key, "r0.validation", "exactly the next step");
 		h.engine.state!.status = "done";
 		h.engine.state!.stopReason = "rank 1 reached";
 		h.engine.store.save(h.engine.state!, "test");
@@ -965,8 +973,8 @@ test("status shows what runs, waits and needs the user", async () => {
 		await toTrain(h);
 		const text = h.engine.status();
 		assert.match(text, /Competition: Comp · other · AUC \(max\) · deadline 2027-02-01 00:00/);
-		assert.match(text, /⏳ r1\.train \(trainer\): training on kaggle · next check/);
-		assert.match(text, /✓ r1\.solve \(solver\): implemented/);
+		assert.match(text, /⏳ r1\.e1\.train \(trainer\): training on kaggle · next check/);
+		assert.match(text, /✓ r1\.e1\.solve \(solver\): implemented/);
 	} finally {
 		h.cleanup();
 	}

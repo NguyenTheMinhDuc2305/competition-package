@@ -46,7 +46,8 @@ const NEEDS_USER = /rd+.[w.]+ needs you:/;
 // answered: first a `write` tool call with the step's result file, then a closing text.
 const RESULTS = {
 	scout: { summary: "read the page", dataReady: true, metricName: "AUC", metricDirection: "max", codeCompetition: false, deadline: "2099-01-01T00:00:00Z", dailySubmissionLimit: 5 },
-	research: { summary: "ideas", proposals: ["proposal01"] },
+	// The step after the scout: the solver builds the shared evaluation standard.
+	validation: { summary: "5-fold split and scorer", status: "ready", scheme: "5-fold stratified, seed 42", command: "python eval.py", metricsPath: "outputs/metrics.json" },
 };
 const t0 = Date.now();
 const at = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
@@ -73,7 +74,7 @@ const server = http.createServer((req, res) => {
 			res.writeHead(200, { "content-type": "text/event-stream" });
 			send("message_start", { type: "message_start", message: { id: "m", type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } } });
 			if (step && !afterTool) {
-				const kind = step.includes(".scout") ? "scout" : "research";
+				const kind = step.includes(".scout") ? "scout" : "validation";
 				const input = { path: `.pi/competition/results/${step}.json`, content: JSON.stringify(RESULTS[kind]) };
 				send("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: `toolu_${upstreamLog.length}`, name: "write", input: {} } });
 				send("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } });
@@ -210,7 +211,7 @@ try {
 		// End when the outcome is clear: the next step started, or the step needs the user.
 		const watch = setInterval(() => {
 			const j = journal();
-			const researchStarted = j.some((e) => e.event === "running" && e.step === "r0.research.t1");
+			const researchStarted = j.some((e) => e.event === "running" && e.step === "r0.validation");
 			const needsUser = notes.some((n) => NEEDS_USER.test(n));
 			if (researchStarted || needsUser) setTimeout(finish, 4000);
 		}, 500);
@@ -241,7 +242,7 @@ try {
 		["the step did not need the user", !NEEDS_USER.test(all) && scout?.status !== "waiting_user"],
 		["r0.scout finished by itself after the reload", scout?.status === "done" && j.some((e) => e.event === "done" && e.step === "r0.scout")],
 		["no failed attempt of r0.scout was counted", !j.some((e) => e.event === "attempt-failed" && e.step === "r0.scout") && (scout?.retries ?? 0) === 0],
-		["the workflow went on to the next step", j.some((e) => e.event === "running" && e.step === "r0.research.t1")],
+		["the workflow went on to the next step", j.some((e) => e.event === "running" && e.step === "r0.validation")],
 		["the scout's lock is released", scoutLocks.length === 0],
 		["no extension error on stderr", !/stale|Unhandled|TypeError/i.test(stderr.join(""))],
 	];

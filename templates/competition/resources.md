@@ -22,4 +22,5 @@ together with the usage recorded by the workflow. Edit it at any time; the next 
 ## Other
 - Anything else the planner should know (e.g. budget, days you cannot watch the runs).
 
-(How often the scout checks discussions is a number in workflow.json: discussionCheckHours.)
+(Numbers the workflow itself uses are in workflow.json, e.g. proposalsPerRound: how many experiments each round runs, one after another;
+maxResourceWaitHours: how long a training may wait for busy GPUs before asking you. The scout reads the discussions once at the start of each round.)

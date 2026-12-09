@@ -187,5 +187,5 @@ test("the shipped workflow files: resources.md and the proposal template", () =>
 	const shipped = listTemplates(templatesDir("competition"));
 	assert.deepEqual(shipped.map((t) => t.name), ["proposal-template.md", "resources.md"]);
 	const resources = lf(shipped.find((t) => t.name === "resources.md")!.content);
-	for (const section of ["## SSH server", "## Kaggle", "## Colab", "## Local storage", "discussionCheckHours"]) assert.ok(resources.includes(section), section);
+	for (const section of ["## SSH server", "## Kaggle", "## Colab", "## Local storage", "proposalsPerRound"]) assert.ok(resources.includes(section), section);
 });

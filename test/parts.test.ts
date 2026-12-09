@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { type ExecRunner, findKaggle, parseCheck, parseCsv, runCheck, setSshRetryMs } from "../src/engine/checkers.ts";
 import { DEFAULT_CONFIG, loadConfig } from "../src/workflow/config.ts";
 import { lineChart, writeProgressDocs } from "../src/workflow/progress.ts";
-import { RESULT_SCHEMAS, validateResult } from "../src/workflow/results.ts";
+import { experimentsOf, RESULT_SCHEMAS, resultSchema, validateResult } from "../src/workflow/results.ts";
 
 const fixed = (stdout: string, code = 0): ExecRunner => async () => ({ code, stdout, stderr: code ? "boom" : "" });
 
@@ -99,6 +99,73 @@ test("results: every step kind has a schema, and the contracts are enforced", ()
 	assert.ok(validateResult("collect", { summary: "s", status: "ok", localPath: "p", cleanup: { done: true, remaining: [] } }).ok);
 });
 
+test("results of the round loop: experiments, exact proposal counts, blocked training, both review modes, the evaluation standard", () => {
+	const ok = (kind: Parameters<typeof validateResult>[0], v: Record<string, unknown>, input: Record<string, unknown> = {}) => validateResult(kind, { summary: "s", ...v }, input);
+	const bad = (kind: Parameters<typeof validateResult>[0], v: Record<string, unknown>, input: Record<string, unknown>, why: RegExp) => {
+		const r = ok(kind, v, input);
+		assert.ok(!r.ok && why.test(r.error), `${kind} ${JSON.stringify(v)}: ${r.ok ? "accepted" : r.error}`);
+	};
+	// plan: experiments in order; the older single form is one experiment
+	const three = [{ proposal: "p1", location: "ssh" }, { proposal: "p2", location: "kaggle" }, { proposal: "p3", location: "ssh" }];
+	assert.ok(ok("plan", { action: "run", experiments: three, reason: "r" }, { proposalsPerRound: 3 }).ok);
+	assert.ok(ok("plan", { action: "run", experiments: three.slice(0, 1), reason: "r" }, { proposalsPerRound: 3 }).ok, "fewer is accepted (the engine warns)");
+	bad("plan", { action: "run", experiments: three, reason: "r" }, { proposalsPerRound: 2 }, /at most 2 experiment/);
+	bad("plan", { action: "run", experiments: [three[0], three[0]], reason: "r" }, {}, /only once/);
+	bad("plan", { action: "run", experiments: [], reason: "r" }, {}, /non-empty list/);
+	bad("plan", { action: "run", experiments: [{ proposal: "p1", location: "moon" }], reason: "r" }, {}, /non-empty list of \{proposal, location/);
+	bad("plan", { action: "run", reason: "r" }, {}, /experiments .* are required for run/);
+	assert.deepEqual(experimentsOf({ proposal: " p9 ", location: "colab" }), [{ proposal: "p9", location: "colab" }]);
+	assert.deepEqual(experimentsOf({ experiments: three }), three);
+	assert.ok(ok("plan", { action: "wait", until: "2026-12-05T00:00:00Z", reason: "r" }).ok);
+	// research: exactly N, or fewer with a reason; steps of an older version keep the old contract
+	assert.ok(ok("research", { proposals: ["a", "b", "c"] }, { proposalsPerRound: 3 }).ok);
+	bad("research", { proposals: ["a", "b"] }, { proposalsPerRound: 3 }, /exactly 3 runnable proposal\(s\) \(you listed 2\).*fewerReason/);
+	assert.ok(ok("research", { proposals: ["a", "b"], fewerReason: "nothing else is defensible" }, { proposalsPerRound: 3 }).ok);
+	bad("research", { proposals: ["a", "b", "c", "d"] }, { proposalsPerRound: 3 }, /exactly 3 .*you listed 4/);
+	bad("adopt-research", { proposals: ["a", "a", "b"] }, { proposalsPerRound: 3 }, /must not repeat/);
+	assert.ok(ok("research", { proposals: ["a", "b", "c", "d", "e"] }).ok, "no count on a debate started by an older version");
+	// train: blocked needs a message; times are optional
+	assert.ok(ok("train", { status: "blocked", location: "ssh", message: "GPU 0-3 busy", retryAfterSec: 1800 }).ok);
+	assert.ok(ok("train", { status: "blocked", location: "ssh", message: "busy", retryAt: "2026-12-01T06:00:00Z" }).ok);
+	bad("train", { status: "blocked", location: "ssh" }, {}, /message \(which resource is busy\) is required for blocked/);
+	bad("train", { status: "blocked", location: "ssh", message: "busy", retryAt: "soon" }, {}, /retryAt must be an ISO/);
+	// solve: needsTraining false is judged by the evaluation standard too
+	assert.ok(ok("solve", { commit: "abc" }).ok);
+	assert.ok(ok("solve", { commit: "abc", needsTraining: false }, { evalMode: "unavailable" }).ok);
+	bad("solve", { commit: "abc", needsTraining: false }, { evalMode: "ready" }, /cv .* or cvUnavailableReason is required/);
+	assert.ok(ok("solve", { commit: "abc", needsTraining: false, cv: 0.7 }, { evalMode: "ready" }).ok);
+	assert.ok(ok("solve", { commit: "abc", needsTraining: false, cvUnavailableReason: "rules-only change" }, { evalMode: "ready" }).ok);
+	// collect: with the standard ready, a CV or the reason there is none
+	const collected = { status: "ok", localPath: "p", cleanup: { done: true, remaining: [] } };
+	bad("collect", collected, { evalMode: "ready" }, /cv \(from the standard scoring command\) or cvUnavailableReason is required/);
+	assert.ok(ok("collect", { ...collected, cv: 0.8 }, { evalMode: "ready" }).ok);
+	assert.ok(ok("collect", { ...collected, cvUnavailableReason: "no OOF written" }, { evalMode: "ready" }).ok);
+	assert.ok(ok("collect", collected, { evalMode: "ready", trainingFailed: true }).ok, "a failed training has no CV to report");
+	assert.ok(ok("collect", collected, { evalMode: "unavailable" }).ok);
+	// review: validity verdicts with the standard; pass/fail (+ fixable) without it
+	const ready = { evalMode: "ready" };
+	assert.ok(ok("review", { verdict: "pass", cv: 0.8, cvDelta: -0.01, cvReliability: "low", recommendation: "hold" }, ready).ok);
+	assert.ok(ok("review", { verdict: "fix", cvReliability: "unknown", recommendation: "hold", issues: ["wrong folds file"] }, ready).ok);
+	assert.ok(ok("review", { verdict: "invalid", cvReliability: "unknown", recommendation: "hold" }, ready).ok);
+	bad("review", { verdict: "fail", cvReliability: "unknown", recommendation: "hold" }, ready, /verdict must be pass, fix or invalid/);
+	bad("review", { verdict: "pass" }, ready, /cvReliability must be.*recommendation must be/);
+	bad("review", { verdict: "fix", cvReliability: "high", recommendation: "submit" }, ready, /issues \(what exactly to fix\) are required for fix/);
+	assert.ok(ok("review", { verdict: "fail", fixable: false }, { evalMode: "unavailable" }).ok);
+	assert.ok(ok("review", { verdict: "fail" }).ok, "results without fixable behave as before");
+	bad("review", { verdict: "fix" }, {}, /verdict must be pass or fail/);
+	bad("review", { verdict: "fail", fixable: "no" }, {}, /fixable must be true or false/);
+	assert.match(resultSchema("review", ready), /"pass" \| "fix" \| "invalid"/);
+	assert.match(resultSchema("review", {}), /"fixable"\?: boolean/);
+	// the evaluation standard
+	assert.ok(ok("validation", { status: "ready", scheme: "5-fold", command: "python eval.py", metricsPath: "m.json", baseline: { cv: 0.5 } }).ok);
+	bad("validation", { status: "ready", scheme: "5-fold" }, {}, /command .* is required for ready; metricsPath/);
+	bad("validation", { status: "unavailable" }, {}, /reason is required for unavailable/);
+	assert.ok(ok("validation", { status: "unavailable", reason: "no labels" }).ok);
+	assert.ok(ok("validation-review", { verdict: "pass" }).ok);
+	bad("validation-review", { verdict: "fail" }, {}, /issues .* are required for fail/);
+	assert.ok(ok("validation-review", { verdict: "fail", issues: ["groups leak across folds"] }).ok);
+});
+
 test("workflow.json: defaults, valid overrides, invalid values reported", () => {
 	const dir = mkdtempSync(join(tmpdir(), "competition-config-"));
 	try {
@@ -117,8 +184,18 @@ test("workflow.json: defaults, valid overrides, invalid values reported", () => 
 		assert.equal(config.debateTurns, 2);
 		assert.equal("agyModel" in config, false);
 		assert.ok(problems.some((p) => /agyModel is ignored.*removed/.test(p)));
-		assert.equal(config.discussionCheckHours, DEFAULT_CONFIG.discussionCheckHours);
+		assert.equal("discussionCheckHours" in config, false, "the timed discussion schedule is gone");
+		assert.ok(problems.some((p) => /discussionCheckHours is ignored \(deprecated\).*once at the start of each round/.test(p)), "an old key is ignored with a warning, whatever its value");
 		assert.equal(problems.length, 3);
+		assert.deepEqual([DEFAULT_CONFIG.proposalsPerRound, DEFAULT_CONFIG.maxResourceWaitHours], [3, 12]);
+		writeFileSync(path, JSON.stringify({ discussionCheckHours: 6, proposalsPerRound: 5, maxResourceWaitHours: 2.5 }));
+		const next = loadConfig(path);
+		assert.deepEqual([next.config.proposalsPerRound, next.config.maxResourceWaitHours, next.problems.length], [5, 2.5, 1]);
+		for (const bad of [0, 11, 2.5, "3"]) {
+			writeFileSync(path, JSON.stringify({ proposalsPerRound: bad }));
+			assert.equal(loadConfig(path).config.proposalsPerRound, 3, `proposalsPerRound ${bad} is refused`);
+			assert.match(loadConfig(path).problems[0]!, /proposalsPerRound must be a whole number from 1 to 10/);
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -11,13 +11,16 @@
  *   /step                         run exactly one step now
  *   /autoloop [on|off]            keep running steps by itself (resumed when Pi starts)
  *   /run report-every <d|off|default>  how often training progress is reported in the chat
+ *   /run validation [rebuild]     the shared evaluation standard; rebuild = build and verify it at the next round start
+ *   /run deadline [continue|final|stop]  the deadline notice, and your answer to it (nothing new starts until you answer)
  *
- * Training reports (start, progress at each check, final) are posted into the main chat as custom
- * messages ("competition-report"): no model call, no turn, and removed from the model's context.
+ * Reports (training start, progress at each check and end; submissions, scores; the deadline
+ * notice) are posted into the main chat as custom messages ("competition-report"): no model call,
+ * no turn, and removed from the model's context.
  *
  * Agents run through custom-pi-subagent-package (pi.events "subagents:run"): each keeps its own
- * session, model/account and MCP servers. Waiting (training, scores, quotas, discussion schedule)
- * uses a timer inside Pi: nothing runs while Pi is closed; when it starts again, overdue checks run
+ * session, model/account and MCP servers. Waiting (training, scores, quotas, busy GPUs, the daily
+ * submission limit) uses a timer inside Pi: nothing runs while Pi is closed; when it starts again, overdue checks run
  * at once.
  */
 import { type ExtensionAPI, type ExtensionContext, getAgentDir, getShellConfig, SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -27,7 +30,7 @@ import { join } from "node:path";
 import { hasEarlierWork, scanProject } from "../src/adopt.ts";
 import { type CheckShell, defaultExec, parseCheck } from "../src/engine/checkers.ts";
 import { HEARTBEAT_MS } from "../src/engine/store.ts";
-import { type AgentRun, Engine } from "../src/workflow/engine.ts";
+import { type AgentRun, DEADLINE_CHOICES, Engine } from "../src/workflow/engine.ts";
 import { clock, type LiveView, renderLive, STEP_TITLES } from "../src/workflow/live.ts";
 import { REPORT_TYPE, type ReportMeta, withoutReports } from "../src/workflow/reports.ts";
 import { parseStartArgs } from "../src/workflow/start-args.ts";
@@ -37,6 +40,7 @@ const SUBAGENTS_RUN = "subagents:run";
 const MAX_TIMER_MS = 60 * 60_000;
 const BUSY_RETRY_MS = 30_000;
 const LIVE_KEY = "competition-live";
+const HOLD_KEY = "competition-deadline";
 const LIVE_REFRESH_MS = 1000;
 const REQUIRED_AGENTS = ["scout", "researcher", "critic", "planner", "solver", "trainer", "reviewer", "submitter"];
 
@@ -70,6 +74,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
 		if (!s) return undefined;
 		if (e.busy) return `🏁 ${e.busy.key} · ${e.busy.agent}`;
 		if (s.status !== "active") return `🏁 ${s.status}`;
+		if (e.holdText() && !s.draining) return "🏁 ⏰ waits for /run deadline continue|final|stop";
 		const waiting = s.steps.find((x) => x.status === "waiting_user");
 		if (waiting) return `🏁 ⏸ ${waiting.key} needs you`;
 		const next = e.nextWakeAt();
@@ -77,7 +82,21 @@ export function registerWorkflow(pi: ExtensionAPI) {
 		if (sleeping && next) return `🏁 ⏳ ${sleeping.key} · ${clock(next)}`;
 		return `🏁 round ${s.round}${s.autoloop ? " · auto" : ""}`;
 	};
-	const refreshStatus = () => engine && setStatus(statusLine(engine));
+	/** The line above the editor while the workflow waits for the user's answer to the deadline notice. */
+	const refreshHold = () => {
+		try {
+			const e = engine;
+			const hold = e?.state?.status === "active" && !e.state.draining ? e.holdText() : undefined;
+			if (ctxRef?.hasUI) ctxRef.ui.setWidget(HOLD_KEY, hold ? [`⏰ competition: ${hold}`] : undefined);
+		} catch {
+			// UI gone
+		}
+	};
+	const refreshStatus = () => {
+		if (!engine) return;
+		setStatus(statusLine(engine));
+		refreshHold();
+	};
 
 	// ---- live progress panel (above the editor, while an agent works) ------------------------------------
 
@@ -194,7 +213,9 @@ export function registerWorkflow(pi: ExtensionAPI) {
 	pi.registerMessageRenderer(REPORT_TYPE, (message, { expanded }, theme) => {
 		const raw = typeof message.content === "string" ? message.content : message.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
 		const [head = "", ...rest] = raw.split("\n");
-		const shown = expanded ? rest : rest.slice(0, 6);
+		// The deadline notice is always shown whole: its last lines are the commands to answer with.
+		const whole = expanded || (message.details as ReportMeta | undefined)?.kind === "deadline";
+		const shown = whole ? rest : rest.slice(0, 6);
 		const more = rest.length - shown.length;
 		const body = [...shown.map((l) => theme.fg("muted", `  ${l}`)), ...(more > 0 ? [theme.fg("dim", `  … ${more} more line(s)`)] : [])];
 		return new Text([theme.fg("accent", head), ...body].join("\n"), 1, 0);
@@ -271,7 +292,9 @@ export function registerWorkflow(pi: ExtensionAPI) {
 		try {
 			if (mode === "one") {
 				const step = await e.runOne();
-				return step ? `${step.key} (${step.agent}): ${e.step(step.key)?.status}` : `nothing to run now.\n${e.status()}`;
+				if (step) return `${step.key} (${step.agent}): ${e.step(step.key)?.status}`;
+				const hold = e.holdText();
+				return `nothing to run now${hold ? `: ${hold}` : "."}\n${e.status()}`;
 			}
 			const ran = await e.loop();
 			return `ran ${ran} step(s).`;
@@ -342,13 +365,15 @@ export function registerWorkflow(pi: ExtensionAPI) {
 
 	// ---- commands --------------------------------------------------------------------------------------
 
-	const RUN_SUBS = ["start", "status", "done", "retry", "skip", "recheck", "stop", "resume", "report-every"];
+	const RUN_SUBS = ["start", "status", "done", "retry", "skip", "recheck", "stop", "resume", "report-every", "validation", "deadline"];
 
 	pi.registerCommand("run", {
-		description: "Competition workflow: /run start <url|name> | status | done <step> | retry <step> | skip <submit-step> <reason> | recheck <step> [check JSON] | stop [--now] | resume | report-every <duration|off|default>",
+		description: "Competition workflow: /run start <url|name> | status | done <step> | retry <step> | skip <submit-step> <reason> | recheck <step> [check JSON] | stop [--now] | resume | report-every <duration|off|default> | validation [rebuild] | deadline [continue|final|stop]",
 		getArgumentCompletions: (prefix) => {
 			const words = prefix.split(/\s+/);
 			if (words.length <= 1) return RUN_SUBS.filter((s) => s.startsWith(words[0] ?? "")).map((s) => ({ value: s, label: s }));
+			if (words[0] === "deadline" && words.length === 2) return DEADLINE_CHOICES.filter((c) => c.startsWith(words[1]!)).map((c) => ({ value: `deadline ${c}`, label: c }));
+			if (words[0] === "validation" && words.length === 2) return "rebuild".startsWith(words[1]!) ? [{ value: "validation rebuild", label: "rebuild" }] : null;
 			if ((words[0] === "done" || words[0] === "retry" || words[0] === "skip" || words[0] === "recheck") && words.length === 2 && engine?.state) {
 				const keys = engine.state.steps.filter((s) => words[0] === "skip" ? s.kind === "submit" && s.status === "waiting_user" : s.status !== "done").map((s) => s.key);
 				return keys.filter((k) => k.startsWith(words[1]!)).map((k) => ({ value: `${words[0]} ${k}`, label: k }));
@@ -360,6 +385,22 @@ export function registerWorkflow(pi: ExtensionAPI) {
 			const [sub = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
 			try {
 				switch (sub) {
+					case "deadline": {
+						// No argument: the notice again. With one: the user's decision (journaled by the engine).
+						const out = e.deadline(rest[0]);
+						say(ctx, rest[0] ? `${PREFIX}: ${out}` : out);
+						if (!rest[0]) return refreshStatus();
+						if (e.state?.status === "active" && e.state.autoloop && !driving) await continueLoop(ctx);
+						else schedule();
+						return;
+					}
+					case "validation":
+						if (!rest[0]) {
+							e.reload();
+							return say(ctx, e.validationStatus());
+						}
+						if (rest[0] !== "rebuild") return say(ctx, `${PREFIX}: usage: /run validation [rebuild]`, "warning");
+						return say(ctx, `${PREFIX}: ${e.rebuildValidation()}`);
 					case "report-every":
 						if (!rest[0]) return say(ctx, `${PREFIX}: usage: /run report-every <duration|off|default> (e.g. 30m, 2h; default = at every check; off = start and final reports only)`, "warning");
 						return say(ctx, `${PREFIX}: ${e.setReportEvery(rest[0])}`);
@@ -433,7 +474,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
 					case "resume":
 						return autoloop(ctx, true, "resumed");
 					default:
-						return say(ctx, `${PREFIX}: unknown /run ${sub}. Use: /run start | status | done <step> | retry <step> | skip <submit-step> <reason> | recheck <step> [check] | stop [--now] | resume | report-every <duration|off|default>`, "warning");
+						return say(ctx, `${PREFIX}: unknown /run ${sub}. Use: /run start | status | done <step> | retry <step> | skip <submit-step> <reason> | recheck <step> [check] | stop [--now] | resume | report-every <duration|off|default> | validation [rebuild] | deadline [continue|final|stop]`, "warning");
 				}
 			} catch (error) {
 				say(ctx, `${PREFIX}: ${errorText(error)}`, "error");
@@ -469,6 +510,7 @@ export function registerWorkflow(pi: ExtensionAPI) {
 		const e = getEngine(ctx);
 		const notReady = on ? readiness(ctx) : undefined;
 		if (notReady) return say(ctx, `${PREFIX}: ${notReady}`, "warning");
+		const noticed = e.state?.deadlineNotice?.at;
 		try {
 			e.setAutoloop(on);
 		} catch (error) {
@@ -479,6 +521,9 @@ export function registerWorkflow(pi: ExtensionAPI) {
 			return say(ctx, `${PREFIX}: autoloop off; the step running now finishes. /step runs one step.`);
 		}
 		say(ctx, `${PREFIX}: ${verb}; it keeps going until it must wait or needs you (/run status, /autoloop off).`);
+		// Still waiting for the answer to the deadline notice (said by the engine when the notice is posted just now).
+		const hold = e.holdText();
+		if (hold && e.state?.deadlineNotice?.at === noticed) say(ctx, `${PREFIX}: ${hold}`, "warning");
 		await continueLoop(ctx);
 	}
 
